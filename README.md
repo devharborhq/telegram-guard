@@ -4,7 +4,7 @@
 
 [![tests](https://github.com/devharborhq/telegram-guard/actions/workflows/tests.yml/badge.svg)](https://github.com/devharborhq/telegram-guard/actions/workflows/tests.yml)
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![chat on Telegram](https://img.shields.io/badge/chat-t.me%2Fdevharborhq-26A5E4?logo=telegram)](https://t.me/devharborhq)
+[![chat on Telegram](https://img.shields.io/badge/chat-t.me%2Fdevharborhq-26A5E4?logo=telegram)](https://t.me/+t1qJ_32133FjNjNk)
 
 An anti-spam and safety bot for a single Telegram group, written in Python on top of
 [python-telegram-bot](https://python-telegram-bot.org/). It was built for a developer community
@@ -225,7 +225,7 @@ access.
 ## Contributing
 
 Contributions are welcome, any level is fine; see [CONTRIBUTING.md](CONTRIBUTING.md). The bot is
-built and maintained by the people in [DevHarbor](https://t.me/devharborhq), a small international
+built and maintained by the people in [DevHarbor](https://t.me/+t1qJ_32133FjNjNk), a small international
 dev group on Telegram, and it guards that group every day. Come say hi there if you want to help,
 have questions or just want to see it in action. New here? [CONTRIBUTING.md](CONTRIBUTING.md#your-first-contribution-step-by-step)
 walks you through your first pull request.

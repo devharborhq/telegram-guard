@@ -1,7 +1,7 @@
 # Contributing
 
 Thanks for helping out. Questions are welcome in the issues or in our Telegram group,
-[t.me/devharborhq](https://t.me/devharborhq). Issues labelled `good first issue` are a good place to start.
+[t.me/devharborhq](https://t.me/+t1qJ_32133FjNjNk). Issues labelled `good first issue` are a good place to start.
 
 - Open an issue before large changes so we can agree on the approach.
 - Keep the bot simple: one main file, few dependencies, and any external service that needs an
@@ -43,4 +43,4 @@ You don't need a bot token or a Telegram group to work on most issues: the tests
 6. **Open a pull request** against `main` and fill in the short template. CI runs the tests on
    Python 3.11, 3.12 and 3.13.
 
-Stuck? Ask in the issue or in [t.me/devharborhq](https://t.me/devharborhq). No question is too small.
+Stuck? Ask in the issue or in [t.me/devharborhq](https://t.me/+t1qJ_32133FjNjNk). No question is too small.
