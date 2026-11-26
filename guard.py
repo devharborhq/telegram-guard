@@ -1191,6 +1191,32 @@ _DRY_RUN_PENDING: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextV
 DRY_RUN_PREFIX = "🧪 DRY RUN — would have: "
 
 
+def update_blockers(package: str, new_version: str) -> list[str]:
+    """Installed packages whose requirements don't allow `package` at `new_version`
+    (e.g. python-telegram-bot pinning httpx<0.29). Empty if `packaging` isn't available."""
+    try:
+        from importlib import metadata
+        from packaging.requirements import Requirement
+        from packaging.utils import canonicalize_name
+        from packaging.version import Version
+    except ImportError:
+        return []
+    target, version, blockers = canonicalize_name(package), Version(new_version), []
+    for dist in metadata.distributions():
+        for line in dist.requires or []:
+            try:
+                req = Requirement(line)
+            except Exception:
+                continue
+            if canonicalize_name(req.name) != target or not req.specifier:
+                continue
+            if req.marker and not req.marker.evaluate({"extra": ""}):
+                continue  # only required by an optional extra
+            if not req.specifier.contains(version, prereleases=True):
+                blockers.append(f"{dist.metadata['Name']} ({req.specifier})")
+    return sorted(set(blockers))
+
+
 class Guard:
     def __init__(self, cfg: dict):
         self.cfg = cfg
@@ -2000,7 +2026,7 @@ class Guard:
                 installed[name] = metadata.version(name)
             except metadata.PackageNotFoundError:
                 pass
-        vulnerable, outdated = [], []
+        vulnerable, outdated, blocked = [], [], []
         try:
             async with httpx.AsyncClient(timeout=30) as http:
                 query = {"queries": [{"package": {"name": n, "ecosystem": "PyPI"}, "version": v} for n, v in installed.items()]}
@@ -2014,10 +2040,17 @@ class Guard:
                     if r.status_code == 200:
                         latest = r.json()["info"]["version"]
                         if latest != version:
-                            outdated.append(f"{name} {version} → {latest}")
+                            blockers = update_blockers(name, latest)
+                            if blockers:
+                                blocked.append(f"{name} {version} → {latest} (held back by {', '.join(blockers)})")
+                            else:
+                                outdated.append(f"{name} {version} → {latest}")
         except Exception as e:
             log.warning("Dependency check failed: %r", e)
             return
+        if blocked:
+            # Not reported to admins: nothing to do until the blocking package allows it.
+            log.info("Updates held back by other packages: %s", "; ".join(blocked))
         if not vulnerable and not outdated:
             log.info("Dependency check: everything up to date, no known vulnerabilities")
             return

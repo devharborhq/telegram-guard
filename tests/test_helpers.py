@@ -220,3 +220,13 @@ def test_load_config_missing_required(tmp_path):
     path.write_text('{"bot_token": "YOUR_BOT_TOKEN", "group_id": "", "log_channel_id": "1"}', encoding="utf-8")
     with pytest.raises(SystemExit):
         guard.load_config(path)
+
+
+def test_update_blockers_finds_pinning_package():
+    from importlib import metadata
+    req = [r for r in (metadata.requires("python-telegram-bot") or []) if r.startswith("httpx") and "extra" not in r]
+    assert req, "python-telegram-bot should depend on httpx"
+    # A version far beyond any upper bound is held back by python-telegram-bot ...
+    assert any(b.startswith("python-telegram-bot") for b in guard.update_blockers("httpx", "99.0"))
+    # ... while the installed version is always allowed.
+    assert guard.update_blockers("httpx", metadata.version("httpx")) == []
