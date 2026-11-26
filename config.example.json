@@ -1,0 +1,27 @@
+{
+  "bot_token": "YOUR_BOT_TOKEN",
+  "group_id": "YOUR_GROUP_ID",
+  "log_channel_id": "YOUR_LOG_CHANNEL_ID",
+  "virustotal_api_key": "YOUR_VIRUSTOTAL_API_KEY",
+
+  "community_name": "Example Dev Community",
+  "group_username": "example_group",
+  "bot_username": "example_guard_bot",
+  "allowed_tme": [],
+  "rules_link": "",
+  "rules_summary": [],
+  "intro_link": "",
+  "welcome_extra": "Questions go to the Help topic, projects to the Projects topic.",
+
+  "resources_topic_id": "",
+  "projects_topic_id": "",
+  "offtopic_topic_id": "",
+
+  "group_captcha": false,
+  "heartbeat": true,
+  "weekly_release_digest": true,
+  "dependency_check": true,
+  "conversation_starters": true,
+  "emoji_font": "",
+  "digest_logo": ""
+}

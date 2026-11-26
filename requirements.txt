@@ -1,0 +1,6 @@
+python-telegram-bot[job-queue]==22.8
+httpx
+# Used for the picture captcha and the release digest image; versions before 13.0.0 have known vulnerabilities
+pillow>=13.0.0
+# Up-to-date HTTPS certificate bundle; versions before 2026.10.23 have a known vulnerability
+certifi>=2026.10.23

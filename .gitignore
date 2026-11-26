@@ -1,0 +1,16 @@
+# Secrets
+config.json
+
+# Data the bot writes at runtime
+*.db
+*.log*
+events.jsonl
+heartbeat.json
+digest.png
+digest.txt
+
+# Python
+__pycache__/
+.pytest_cache/
+.venv/
+venv/
