@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="320" viewBox="0 0 900 320" role="img" aria-label="telegram-guard terminal banner">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#05080f"/>
+      <stop offset="1" stop-color="#071a1f"/>
+    </linearGradient>
+    <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M24 0H0V24" fill="none" stroke="#5eead4" stroke-opacity="0.05"/>
+    </pattern>
+    <pattern id="scan" width="4" height="4" patternUnits="userSpaceOnUse">
+      <rect width="4" height="1" fill="#000" fill-opacity="0.25"/>
+    </pattern>
+    <filter id="glow" x="-20%" y="-50%" width="140%" height="200%">
+      <feGaussianBlur stdDeviation="2.2" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <style>
+      .m { font-family: "JetBrains Mono", "Fira Code", Consolas, "DejaVu Sans Mono", monospace; font-size: 17px; }
+      .p { fill: #5eead4; }
+      .c { fill: #e6edf3; }
+      .d { fill: #7d8590; }
+      .a { fill: #5eead4; }
+      .w { fill: #f0c674; }
+      .cur { fill: #5eead4; animation: blink 1s steps(1) infinite; }
+      @keyframes blink { 50% { opacity: 0; } }
+      .l { opacity: 0; animation: show 0.01s forwards; }
+      @keyframes show { to { opacity: 1; } }
+    </style>
+    <clipPath id="t1"><rect x="60" y="82" height="26" width="0"><animate attributeName="width" from="0" to="170" begin="0.4s" dur="0.6s" fill="freeze"/></rect></clipPath>
+    <clipPath id="t2"><rect x="60" y="148" height="26" width="0"><animate attributeName="width" from="0" to="200" begin="2.1s" dur="0.7s" fill="freeze"/></rect></clipPath>
+    <clipPath id="t3"><rect x="60" y="208" height="26" width="0"><animate attributeName="width" from="0" to="210" begin="4.0s" dur="0.7s" fill="freeze"/></rect></clipPath>
+  </defs>
+
+  <rect width="900" height="320" fill="url(#bg)"/>
+  <rect width="900" height="320" fill="url(#grid)"/>
+
+  <!-- window -->
+  <rect x="30" y="24" width="840" height="272" rx="10" fill="#0b1117" fill-opacity="0.85" stroke="#5eead4" stroke-opacity="0.35"/>
+  <rect x="30" y="24" width="840" height="34" rx="10" fill="#0f1a21"/>
+  <rect x="30" y="48" width="840" height="10" fill="#0f1a21"/>
+  <circle cx="54" cy="41" r="6" fill="#ff5f56"/><circle cx="74" cy="41" r="6" fill="#ffbd2e"/><circle cx="94" cy="41" r="6" fill="#27c93f"/>
+  <text x="450" y="46" text-anchor="middle" class="m d" font-size="14">root@devharbor: ~/telegram-guard</text>
+
+  <!-- anchor mark -->
+  <g transform="translate(760 150)" filter="url(#glow)" fill="none" stroke="#5eead4" stroke-width="5" stroke-linecap="round" opacity="0.9">
+    <circle cx="0" cy="-58" r="10"/>
+    <path d="M0 -48 V48 M-24 -30 H24 M-44 18 C-40 44 -20 56 0 56 C20 56 40 44 44 18"/>
+    <path d="M-50 26 L-44 14 L-34 24 M50 26 L44 14 L34 24"/>
+  </g>
+  <text x="760" y="245" text-anchor="middle" class="m a" font-size="16" filter="url(#glow)">&lt;/&gt;</text>
+
+  <!-- session -->
+  <g class="m" font-size="16">
+    <text x="60" y="100"><tspan class="p">$ </tspan></text>
+    <text x="78" y="100" class="c" clip-path="url(#t1)">./guard --watch</text>
+    <text x="60" y="130" class="l" style="animation-delay:1.2s"><tspan class="d">[12:04:11] </tspan><tspan class="a" x="176">BLOCK</tspan><tspan class="c" x="238">shortened link  </tspan><tspan class="d">bit.ly/fr33-n1tro</tspan></text>
+    <text x="60" y="156" class="l" style="animation-delay:1.8s"><tspan class="d">[12:04:19] </tspan><tspan class="a" x="176">BAN</tspan><tspan class="c" x="238">CAS-listed spammer joined</tspan></text>
+    <text x="60" y="182" class="l" style="animation-delay:2.4s"><tspan class="d">[12:05:02] </tspan><tspan class="w" x="176">SCAN</tspan><tspan class="c" x="238">setup.zip  </tspan><tspan class="d">VirusTotal 0/64 </tspan><tspan class="a">clean</tspan></text>
+    <text x="60" y="208" class="l" style="animation-delay:3.0s"><tspan class="d">[12:05:40] </tspan><tspan class="a" x="176">MUTE</tspan><tspan class="c" x="238">flood: 7 msgs / 10s</tspan></text>
+    <text x="60" y="234" class="l" style="animation-delay:3.6s"><tspan class="d">[12:06:13] </tspan><tspan class="a" x="176">DROP</tspan><tspan class="c" x="238">"Admin_Supp0rt" impersonation</tspan></text>
+    <text x="60" y="270" class="l" style="animation-delay:4.2s"><tspan class="a">telegram-guard</tspan><tspan class="d"> // keeps the spam out so the group can talk</tspan></text>
+  </g>
+
+  <rect width="900" height="320" fill="url(#scan)" pointer-events="none"/>
+</svg>

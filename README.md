@@ -1,5 +1,7 @@
 # Telegram Guard
 
+<p align="center"><img src="assets/banner.svg" alt="telegram-guard watching a group" width="100%"></p>
+
 [![tests](https://github.com/devharborhq/telegram-guard/actions/workflows/tests.yml/badge.svg)](https://github.com/devharborhq/telegram-guard/actions/workflows/tests.yml)
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![chat on Telegram](https://img.shields.io/badge/chat-t.me%2Fdevharborhq-26A5E4?logo=telegram)](https://t.me/devharborhq)
