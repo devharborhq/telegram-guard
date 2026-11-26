@@ -133,15 +133,16 @@ detection, domain checks, file checks, config loading) and need no network or Te
 Contributions are welcome, any level is fine; see [CONTRIBUTING.md](CONTRIBUTING.md). The bot is
 built and maintained by the people in [DevHarbor](https://t.me/devharborhq), a small international
 dev group on Telegram, and it guards that group every day. Come say hi there if you want to help,
-have questions or just want to see it in action.
+have questions or just want to see it in action. New here? [CONTRIBUTING.md](CONTRIBUTING.md#your-first-contribution-step-by-step)
+walks you through your first pull request.
 
 Some good first issues (see the [issue list](https://github.com/devharborhq/telegram-guard/issues)):
 
-- More spam rules, with test cases (new scam phrasing shows up all the time)
-- Tests for the async handlers using a mocked `Bot`
-- Moving the thresholds into the config file
-- Translations (i18n) for member-facing texts
-- A small admin panel or dashboard built on `events.jsonl` and `guard.db`
+- More spam rules, with test cases (new scam phrasing shows up all the time): [#1](https://github.com/devharborhq/telegram-guard/issues/1)
+- Tests for the async handlers using a mocked `Bot`: [#3](https://github.com/devharborhq/telegram-guard/issues/3)
+- Moving the thresholds into the config file: [#2](https://github.com/devharborhq/telegram-guard/issues/2)
+- Translations (i18n) for member-facing texts: [#5](https://github.com/devharborhq/telegram-guard/issues/5)
+- A small admin panel or dashboard built on `events.jsonl` and `guard.db`: [#4](https://github.com/devharborhq/telegram-guard/issues/4)
 
 ## Security
 
