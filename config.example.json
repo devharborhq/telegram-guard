@@ -24,6 +24,18 @@
   "conversation_starters": true,
   "learning_filter": true,
   "classifier_threshold": 0.95,
+
+  "dry_run": false,
+  "data_dir": "",
+  "approve_after": 5,
+  "duplicates_limit": 3,
+  "duplicates_window": 3600,
+  "reactions_limit": 10,
+  "reactions_window": 3600,
+  "short_probe_limit": 4,
+  "letter_spacing_check": true,
+  "mixed_script_check": true,
+
   "emoji_font": "",
   "digest_logo": ""
 }

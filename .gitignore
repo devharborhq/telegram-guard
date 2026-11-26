@@ -6,6 +6,7 @@ config.json
 *.log*
 events.jsonl
 heartbeat.json
+data/
 digest.png
 digest.txt
 

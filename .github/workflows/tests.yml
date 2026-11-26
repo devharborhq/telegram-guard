@@ -25,3 +25,15 @@ jobs:
       - run: pip install -r requirements-dev.txt
       - run: python -m py_compile guard.py release_digest.py
       - run: python -m pytest -q
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t telegram-guard:ci .
+      # Without a config the bot must start, find its dependencies and stop with a clear message
+      - name: Image starts
+        run: |
+          out="$(docker run --rm telegram-guard:ci 2>&1 || true)"
+          echo "$out"
+          echo "$out" | grep -q "config.json not found"

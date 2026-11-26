@@ -1,0 +1,25 @@
+# Secrets: the config is mounted at run time, never copied into the image
+config.json
+
+# Runtime data
+*.db
+*.db-journal
+*.log*
+events.jsonl
+heartbeat.json
+digest.png
+digest.txt
+data/
+
+# Not needed in the image
+.git
+.github
+.gitattributes
+assets/
+deploy/
+tests/
+__pycache__/
+.pytest_cache/
+.venv/
+venv/
+*.md

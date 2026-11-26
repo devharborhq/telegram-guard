@@ -21,15 +21,22 @@ What it does:
     if clean, the bot reposts the file with a "scanned" note.
   - Learning filter: a small Naive Bayes classifier, taught by the admins with /spam and with
     "spam / not spam" buttons in the log channel, catches spam the fixed rules miss.
+  - Evasion checks: duplicate messages, reaction spam, letter-spaced words and words that mix
+    Latin with lookalike Cyrillic/Greek letters; trusted ("approved") members skip the
+    false-positive-prone text checks.
+  - Dry-run mode ("dry_run": true): the bot only reports what it would have done.
   - Every action is written to a private admin log channel.
 
 Run:     python guard.py
 Config:  config.json (secret; see config.example.json)
+Data:    guard.db, events.jsonl, heartbeat.json and the logs go to the folder named by the
+         GUARD_DATA_DIR environment variable or the "data_dir" config key (default: this folder)
 """
 from __future__ import annotations
 
 import asyncio
 import base64
+import contextvars
 import hashlib
 import html
 import io
@@ -69,14 +76,20 @@ from telegram.ext import (
     CommandHandler,
     ContextTypes,
     MessageHandler,
+    MessageReactionHandler,
+    TypeHandler,
     filters,
 )
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
-DB_PATH = BASE_DIR / "guard.db"
-EVENTS_PATH = BASE_DIR / "events.jsonl"
-HEARTBEAT_PATH = BASE_DIR / "heartbeat.json"
+# Every file the bot writes at runtime lives in DATA_DIR (see set_data_dir). The environment
+# variable is read here already so the log file lands in the right place from the start.
+DATA_DIR_ENV = "GUARD_DATA_DIR"
+DATA_DIR = Path(os.environ[DATA_DIR_ENV]).expanduser().resolve() if os.environ.get(DATA_DIR_ENV) else BASE_DIR
+DB_PATH = DATA_DIR / "guard.db"
+EVENTS_PATH = DATA_DIR / "events.jsonl"
+HEARTBEAT_PATH = DATA_DIR / "heartbeat.json"
 
 # --- Tunable thresholds --------------------------------------------------------
 # Visible in-group join check (picture match) for members who joined without the private check.
@@ -119,7 +132,9 @@ def _log_file_handler() -> logging.Handler:
     get a plain file handler so they don't lock or rotate the bot's own log."""
     if Path(sys.argv[0]).resolve() == Path(__file__).resolve():
         from logging.handlers import TimedRotatingFileHandler
-        return TimedRotatingFileHandler(BASE_DIR / "guard.log", when="midnight", backupCount=14, encoding="utf-8")
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        return TimedRotatingFileHandler(DATA_DIR / "guard.log", when="midnight", backupCount=14, encoding="utf-8",
+                                        delay=True)
     return logging.FileHandler(BASE_DIR / "guard_test.log", encoding="utf-8")
 
 
@@ -133,6 +148,35 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("guard")
 
 
+def resolve_data_dir(cfg: dict) -> Path:
+    """Where runtime files go: GUARD_DATA_DIR (set by the Docker image), else the "data_dir"
+    config key, else the folder guard.py is in (so existing installations are unchanged).
+    A relative path is taken relative to guard.py's folder."""
+    raw = os.environ.get(DATA_DIR_ENV) or cfg.get("data_dir")
+    if not raw:
+        return BASE_DIR
+    path = Path(raw).expanduser()
+    return (path if path.is_absolute() else BASE_DIR / path).resolve()
+
+
+def set_data_dir(path: Path) -> None:
+    """Points every runtime file (database, event log, heartbeat, guard.log) at `path`."""
+    global DATA_DIR, DB_PATH, EVENTS_PATH, HEARTBEAT_PATH
+    path.mkdir(parents=True, exist_ok=True)
+    if path == DATA_DIR:
+        return
+    DATA_DIR, DB_PATH, EVENTS_PATH, HEARTBEAT_PATH = (
+        path, path / "guard.db", path / "events.jsonl", path / "heartbeat.json")
+    root = logging.getLogger()
+    for handler in list(root.handlers):  # move the bot's own log file (not the test log) along
+        if isinstance(handler, logging.FileHandler) and Path(handler.baseFilename).name == "guard.log":
+            root.removeHandler(handler)
+            handler.close()
+            moved = _log_file_handler()
+            moved.setFormatter(handler.formatter)
+            root.addHandler(moved)
+
+
 # --- Helpers (testable without Telegram) ----------------------------------------
 def _opt_int(data: dict, key: str) -> int | None:
     value = str(data.get(key, "")).strip()
@@ -141,6 +185,18 @@ def _opt_int(data: dict, key: str) -> int | None:
 
 def _opt_str(data: dict, key: str) -> str | None:
     return str(data.get(key, "") or "").strip() or None
+
+
+def _int_setting(data: dict, key: str, default: int, minimum: int = 0) -> int:
+    """A whole-number setting; empty = default. Exits with a clear message if it is invalid."""
+    value = str(data.get(key, "")).strip()
+    try:
+        number = int(value) if value else default
+    except ValueError:
+        number = minimum - 1
+    if number < minimum:
+        sys.exit(f"ERROR: {key} in config.json must be a whole number of at least {minimum}")
+    return number
 
 
 def load_config(path: Path = CONFIG_PATH) -> dict:
@@ -161,6 +217,9 @@ def load_config(path: Path = CONFIG_PATH) -> dict:
         threshold = -1.0
     if not 0.5 < threshold <= 1.0:
         sys.exit("ERROR: classifier_threshold in config.json must be a number above 0.5 and at most 1.0")
+    duplicates_limit = _int_setting(data, "duplicates_limit", DUPLICATES_LIMIT)
+    if duplicates_limit == 1:  # 1 would treat every message as its own duplicate
+        sys.exit("ERROR: duplicates_limit in config.json must be 0 (off) or at least 2")
     return {
         "bot_token": str(data["bot_token"]).strip(),
         "group_id": int(str(data["group_id"]).strip()),
@@ -191,6 +250,19 @@ def load_config(path: Path = CONFIG_PATH) -> dict:
         "digest_logo": _opt_str(data, "digest_logo"),
         "learning_filter": bool(data.get("learning_filter", True)),
         "classifier_threshold": threshold,
+        # Report what would have happened instead of deleting, banning, muting or declining anything
+        "dry_run": bool(data.get("dry_run", False)),
+        # Folder for guard.db, events.jsonl, heartbeat.json and the logs (None = next to guard.py)
+        "data_dir": _opt_str(data, "data_dir"),
+        # Behaviour and evasion checks (0 turns a count-based check off)
+        "approve_after": _int_setting(data, "approve_after", APPROVE_AFTER),
+        "duplicates_limit": duplicates_limit,
+        "duplicates_window": _int_setting(data, "duplicates_window", DUPLICATES_WINDOW, minimum=1),
+        "reactions_limit": _int_setting(data, "reactions_limit", REACTIONS_LIMIT),
+        "reactions_window": _int_setting(data, "reactions_window", REACTIONS_WINDOW, minimum=1),
+        "short_probe_limit": _int_setting(data, "short_probe_limit", SHORT_PROBE_LIMIT),
+        "letter_spacing_check": bool(data.get("letter_spacing_check", True)),
+        "mixed_script_check": bool(data.get("mixed_script_check", True)),
     }
 
 
@@ -272,6 +344,15 @@ CAPTCHA_MIN_SECONDS = 1.5   # answers faster than this = bot (a human can't look
 WARN_LIMIT = 3              # this many warnings = automatic mute
 WARN_EXPIRY = 30 * 86400    # warnings stay valid for 30 days
 WARN_MUTE = 86400           # mute for 24 hours after reaching the limit
+# Behaviour and evasion checks (defaults; most can be changed in config.json)
+APPROVE_AFTER = 5           # clean messages after which a member is "approved" (0 = never automatically)
+CLEAN_MIN_LENGTH = 15       # shorter messages don't count as clean, and count as "short" for probing
+DUPLICATES_LIMIT = 3        # the same text this many times...
+DUPLICATES_WINDOW = 3600    # ...within this many seconds: the repeats are deleted
+REACTIONS_LIMIT = 10        # more reactions than this...
+REACTIONS_WINDOW = 3600     # ...within this many seconds, from someone who never posted = bot
+SHORT_PROBE_LIMIT = 4       # more short messages than this in the first 24 hours: admins are told
+SPACED_LETTERS_MIN = 6      # this many single letters in a row ("f r e e m o") = evasion
 
 
 def parse_duration(text: str | None, default: int = 3600) -> int | None:
@@ -301,8 +382,179 @@ _LEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t
 MIN_BRAND_LENGTH = 3        # a shorter community keyword would match far too many names
 
 
+# --- Lookalike letters (homoglyphs) ------------------------------------------------
+# Cyrillic and Greek letters that look like Latin ones. Spammers swap them into English words
+# ("free" spelled with a Cyrillic "e") so word filters miss the word. Written as escapes on
+# purpose: in the source they would look exactly like Latin letters.
+HOMOGLYPHS = {
+    # Cyrillic lowercase: a e o p c y x i j s d q w h l
+    "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p", "\u0441": "c", "\u0443": "y",
+    "\u0445": "x", "\u0456": "i", "\u0458": "j", "\u0455": "s", "\u0501": "d", "\u051b": "q",
+    "\u051d": "w", "\u04bb": "h", "\u04cf": "l",
+    # Cyrillic uppercase: A B E K M H O P C T X Y S I J Q W
+    "\u0410": "A", "\u0412": "B", "\u0415": "E", "\u041a": "K", "\u041c": "M", "\u041d": "H",
+    "\u041e": "O", "\u0420": "P", "\u0421": "C", "\u0422": "T", "\u0425": "X", "\u0423": "Y",
+    "\u0405": "S", "\u0406": "I", "\u0408": "J", "\u051a": "Q", "\u051c": "W",
+    # Greek lowercase: o a e p i k v u x
+    "\u03bf": "o", "\u03b1": "a", "\u03b5": "e", "\u03c1": "p", "\u03b9": "i", "\u03ba": "k",
+    "\u03bd": "v", "\u03c5": "u", "\u03c7": "x",
+    # Greek uppercase: A B E Z H I K M N O P T Y X
+    "\u0391": "A", "\u0392": "B", "\u0395": "E", "\u0396": "Z", "\u0397": "H", "\u0399": "I",
+    "\u039a": "K", "\u039c": "M", "\u039d": "N", "\u039f": "O", "\u03a1": "P", "\u03a4": "T",
+    "\u03a5": "Y", "\u03a7": "X",
+    # Latin "script g" (IPA), used in place of a plain g
+    "\u0261": "g",
+}
+_HOMOGLYPH_TABLE = str.maketrans(HOMOGLYPHS)
+_WORD = re.compile(r"[^\W\d_]+")
+
+
+def _script(ch: str) -> str:
+    """'latin', 'cyrillic', 'greek' or 'other' for a letter (rough Unicode block check)."""
+    o = ord(ch)
+    if 0x0400 <= o <= 0x052F:
+        return "cyrillic"
+    if 0x0370 <= o <= 0x03FF:
+        return "greek"
+    if ch.isascii() or 0x00C0 <= o <= 0x024F or 0x1E00 <= o <= 0x1EFF or o == 0x0261:
+        return "latin"
+    return "other"
+
+
+def _native_word(word: str) -> bool:
+    """A real Cyrillic/Greek word: it has at least one Cyrillic/Greek letter without a Latin lookalike."""
+    return any(_script(c) in ("cyrillic", "greek") and c not in HOMOGLYPHS for c in word)
+
+
+def _lookalike_mix(word: str) -> bool:
+    """Latin letters mixed with Cyrillic/Greek letters that are all Latin lookalikes ("fr" + Cyrillic "ee")."""
+    foreign = [c for c in word if _script(c) in ("cyrillic", "greek")]
+    return bool(foreign) and any(_script(c) == "latin" for c in word) and all(c in HOMOGLYPHS for c in foreign)
+
+
+def fold_homoglyphs(text: str | None) -> str:
+    """Maps Cyrillic/Greek lookalike letters to Latin without damaging real Cyrillic or Greek text.
+    In a message that contains a real Cyrillic/Greek word (Russian, Ukrainian, Greek ...), only
+    words that mix Latin letters with lookalikes are changed; in a message without one, every
+    lookalike is a disguise and is mapped."""
+    text = text or ""
+    if not any(c in HOMOGLYPHS for c in text):
+        return text
+    if not any(_native_word(w) for w in _WORD.findall(text)):
+        return text.translate(_HOMOGLYPH_TABLE)
+    return _WORD.sub(lambda m: m.group(0).translate(_HOMOGLYPH_TABLE) if _lookalike_mix(m.group(0))
+                     else m.group(0), text)
+
+
+def mixed_script_words(text: str | None) -> list[str]:
+    """Words that hide lookalike Cyrillic/Greek letters among Latin ones ("free" with a Cyrillic
+    "e"), a filter-evasion trick. A fully Cyrillic or Greek message and a sentence with separate Latin and Cyrillic words
+    are not flagged, and neither is anything in a message that also has a real Cyrillic/Greek word
+    (for example a Ukrainian member typing a Latin "i" inside a Cyrillic word)."""
+    words = _WORD.findall(text or "")
+    if any(_native_word(w) for w in words):
+        return []
+    return [w for w in words if len(w) >= 2 and _lookalike_mix(w)]
+
+
+# Single letters separated by spaces or dots: "f r e e  m o n e y", "D M  m e", "f.r.e.e"
+_SPACED_RUN = re.compile(r"(?<!\w)[^\W\d_](?:[ .\u00a0]{1,3}[^\W\d_](?!\w))+")
+_SPACED_WORD = re.compile(r"(?<!\w)[^\W\d_](?:[ .][^\W\d_](?!\w))+")
+
+
+def spaced_letter_run(text: str | None, minimum: int = SPACED_LETTERS_MIN) -> str | None:
+    """The letters of the first run of at least `minimum` single letters in a row, else None."""
+    for m in _SPACED_RUN.finditer(text or ""):
+        letters = re.sub(r"\W", "", m.group(0))
+        if len(letters) >= minimum:
+            return letters
+    return None
+
+
+def join_spaced_letters(text: str | None) -> str:
+    """Joins letter-spaced words back together for the text rules: a single space or dot joins
+    letters, a wider gap separates words ("D M  m e" -> "DM  me", "f r e e  m o n e y" -> "free  money")."""
+    return _SPACED_WORD.sub(lambda m: re.sub(r"[ .]", "", m.group(0)), text or "")
+
+
+def duplicate_key(text: str | None) -> str | None:
+    """The normalized form two messages share when they are "the same text" (case, spacing,
+    punctuation and lookalike letters don't matter); None for texts too short to compare."""
+    norm = join_spaced_letters(fold_homoglyphs(unicodedata.normalize("NFKC", text or ""))).lower()
+    norm = " ".join(re.findall(r"\w+", norm))
+    return norm if len(norm) >= CLEAN_MIN_LENGTH else None
+
+
+def is_short_message(text: str | None) -> bool:
+    """Short text, or media without a caption (used to spot accounts probing the filters)."""
+    return len((text or "").strip()) < CLEAN_MIN_LENGTH
+
+
+def should_approve(clean_count: int, approve_after: int, new: bool) -> bool:
+    """Enough clean messages, and past the first 24 hours (so a fresh bot can't farm its way in)."""
+    return approve_after > 0 and clean_count >= approve_after and not new
+
+
+def _reaction_key(reaction) -> tuple:
+    return reaction.type, getattr(reaction, "emoji", None) or getattr(reaction, "custom_emoji_id", None)
+
+
+def added_reactions(old, new) -> int:
+    """How many reactions one MessageReactionUpdated adds (removing a reaction adds nothing)."""
+    before = {_reaction_key(r) for r in old or ()}
+    return sum(1 for r in new or () if _reaction_key(r) not in before)
+
+
+class SlidingCounter:
+    """Counts events per key within a sliding time window (in memory)."""
+
+    def __init__(self, window: float):
+        self.window = window
+        self.events: dict = defaultdict(deque)
+
+    def add(self, key, now: float, n: int = 1) -> int:
+        """Records n events at `now`; returns how many events `key` has within the window."""
+        if len(self.events) > 10000:  # forget keys that have gone quiet
+            for k in [k for k, q in self.events.items() if not q or now - q[-1] > self.window]:
+                del self.events[k]
+        q = self.events[key]
+        q.extend([now] * n)
+        while q and now - q[0] > self.window:
+            q.popleft()
+        return len(q)
+
+    def clear(self, key) -> None:
+        self.events.pop(key, None)
+
+
+class DuplicateTracker:
+    """Remembers recent message texts per user and finds the repeats to delete."""
+
+    def __init__(self, limit: int, window: float):
+        self.limit = limit
+        self.window = window
+        self.seen: dict[tuple[int, str], list[list]] = {}
+
+    def add(self, user_id: int, key: str | None, message_id: int, now: float) -> list[int]:
+        """Records a message. Once the same text reaches `limit` copies within the window, returns
+        the message ids to delete: every copy except the first, each id only once."""
+        if not self.limit or key is None:
+            return []
+        if len(self.seen) > 10000:
+            self.seen = {k: v for k, v in self.seen.items() if v and now - v[-1][0] <= self.window}
+        entries = [e for e in self.seen.get((user_id, key), []) if now - e[0] <= self.window]
+        entries.append([now, message_id, False])  # [time, message id, already deleted]
+        self.seen[(user_id, key)] = entries
+        if len(entries) < self.limit:
+            return []
+        doomed = [e for e in entries[1:] if not e[2]]
+        for e in doomed:
+            e[2] = True
+        return [e[1] for e in doomed]
+
+
 def _ascii(text: str) -> str:
-    return unicodedata.normalize("NFKD", text or "").encode("ascii", "ignore").decode()
+    return unicodedata.normalize("NFKD", fold_homoglyphs(text)).encode("ascii", "ignore").decode()
 
 
 def normalize_name(text: str) -> str:
@@ -349,7 +601,7 @@ def is_impersonation(*names: str | None, brand: str | None = None) -> bool:
 def spam_score(text: str | None) -> int:
     if not text:
         return 0
-    lower = text.lower()
+    lower = fold_homoglyphs(unicodedata.normalize("NFKC", text)).lower()
     return sum(p for pattern, p in SPAM_PATTERNS if re.search(pattern, lower))
 
 
@@ -396,7 +648,7 @@ def _piece_tokens(piece: str) -> list[str]:
 def tokenize(text: str | None) -> list[str]:
     """Normalized word unigrams plus adjacent bigrams: NFKC + lowercase, links -> <url>,
     numbers -> <num>, @handles -> <mention>; emoji and currency signs are kept as tokens."""
-    text = unicodedata.normalize("NFKC", text or "").lower()
+    text = fold_homoglyphs(unicodedata.normalize("NFKC", text or "")).lower()
     words: list[str] = []
     pos = 0
     for m in _CLS_URL.finditer(text):
@@ -762,8 +1014,8 @@ async def domain_age_days(domain: str, cache: dict) -> int | None:
 
 # --- Persistent storage -------------------------------------------------------------
 class Store:
-    def __init__(self, path: Path = DB_PATH):
-        self.db = sqlite3.connect(path)
+    def __init__(self, path: Path | None = None):
+        self.db = sqlite3.connect(path or DB_PATH)
         self.db.execute("CREATE TABLE IF NOT EXISTS member (user_id INTEGER PRIMARY KEY, joined_at REAL)")
         self.db.execute("CREATE TABLE IF NOT EXISTS warning (id INTEGER PRIMARY KEY AUTOINCREMENT, "
                         "user_id INTEGER, ts REAL, reason TEXT, issued_by INTEGER)")
@@ -775,7 +1027,13 @@ class Store:
         # Recent moderation actions that log-channel buttons refer to
         self.db.execute("CREATE TABLE IF NOT EXISTS action (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, "
                         "chat_id INTEGER, text TEXT, reason TEXT, ts INTEGER)")
+        # Trusted members (enough clean messages, or an admin said "not spam"), their progress
+        # towards it, and who has ever posted (reaction-only accounts are typical bots)
+        self.db.execute("CREATE TABLE IF NOT EXISTS approved (user_id INTEGER PRIMARY KEY, ts REAL)")
+        self.db.execute("CREATE TABLE IF NOT EXISTS clean (user_id INTEGER PRIMARY KEY, count INTEGER)")
+        self.db.execute("CREATE TABLE IF NOT EXISTS poster (user_id INTEGER PRIMARY KEY, ts REAL)")
         self.db.commit()
+        self._posters: set[int] = set()
 
     def add_warning(self, user_id: int, reason: str, issued_by: int) -> int:
         """Adds a warning; returns the number of warnings within WARN_EXPIRY."""
@@ -804,6 +1062,48 @@ class Store:
     def is_new(self, user_id: int) -> bool:
         row = self.db.execute("SELECT joined_at FROM member WHERE user_id = ?", (user_id,)).fetchone()
         return bool(row) and time.time() - row[0] < NEW_MEMBER_PERIOD
+
+    def joined_while_running(self, user_id: int) -> bool:
+        """True if the bot saw this member join (older members are unknown to it)."""
+        return self.db.execute("SELECT 1 FROM member WHERE user_id = ?", (user_id,)).fetchone() is not None
+
+    # -- approved (trusted) members --
+    def is_approved(self, user_id: int) -> bool:
+        return self.db.execute("SELECT 1 FROM approved WHERE user_id = ?", (user_id,)).fetchone() is not None
+
+    def approve(self, user_id: int) -> None:
+        self.db.execute("INSERT OR REPLACE INTO approved VALUES (?, ?)", (user_id, time.time()))
+        self.db.execute("DELETE FROM clean WHERE user_id = ?", (user_id,))
+        self.db.commit()
+
+    def unapprove(self, user_id: int) -> None:
+        """Removes the approval and the clean-message progress towards it."""
+        self.db.execute("DELETE FROM approved WHERE user_id = ?", (user_id,))
+        self.db.execute("DELETE FROM clean WHERE user_id = ?", (user_id,))
+        self.db.commit()
+
+    def add_clean(self, user_id: int) -> int:
+        """Counts one clean message; returns the member's clean-message count."""
+        self.db.execute("INSERT INTO clean VALUES (?, 1) ON CONFLICT(user_id) DO UPDATE SET count = count + 1",
+                        (user_id,))
+        self.db.commit()
+        return self.db.execute("SELECT count FROM clean WHERE user_id = ?", (user_id,)).fetchone()[0]
+
+    # -- members who have posted at least once --
+    def mark_posted(self, user_id: int) -> None:
+        if user_id in self._posters:
+            return
+        self._posters.add(user_id)
+        self.db.execute("INSERT OR IGNORE INTO poster VALUES (?, ?)", (user_id, time.time()))
+        self.db.commit()
+
+    def has_posted(self, user_id: int) -> bool:
+        if user_id in self._posters:
+            return True
+        found = self.db.execute("SELECT 1 FROM poster WHERE user_id = ?", (user_id,)).fetchone() is not None
+        if found:
+            self._posters.add(user_id)
+        return found
 
     # -- learning filter samples --
     def add_sample(self, text: str, label: str, added_by: int | None = None, action_id: int | None = None) -> int | None:
@@ -885,6 +1185,12 @@ def load_seed_samples(store: Store, directory: Path = SAMPLES_DIR) -> int:
 
 
 # --- Bot ----------------------------------------------------------------------------
+# Destructive actions skipped in dry-run mode, collected until the next log entry reports them.
+# A context variable keeps concurrent handlers (and the tasks they start) from mixing notes.
+_DRY_RUN_PENDING: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar("dry_run_pending", default=())
+DRY_RUN_PREFIX = "🧪 DRY RUN — would have: "
+
+
 class Guard:
     def __init__(self, cfg: dict):
         self.cfg = cfg
@@ -900,13 +1206,18 @@ class Guard:
         self.locked = False
         self.message_times: dict[int, deque[float]] = defaultdict(deque)
         self.dm_captcha: dict[int, dict] = {}   # join requests waiting for the private check
-        self.approved: set[int] = set()         # passed the private check and were let in (skip the group check)
+        self.passed_check: set[int] = set()     # passed the private check and were let in (skip the group check)
         self.dm_scanning: set[int] = set()      # members whose private file is being scanned
         self.domain_ages: dict[str, int | None] = {}
         self.last_report: dict[int, float] = {}
         self.newcomers: list = []
         self.welcome_job = None
         self.violations: dict[int, deque[float]] = defaultdict(deque)
+        self.dry_run = bool(cfg.get("dry_run", False))
+        self.duplicates = DuplicateTracker(cfg.get("duplicates_limit", DUPLICATES_LIMIT),
+                                           cfg.get("duplicates_window", DUPLICATES_WINDOW))
+        self.reactions = SlidingCounter(cfg.get("reactions_window", REACTIONS_WINDOW))
+        self.short_probes = SlidingCounter(NEW_MEMBER_PERIOD)
         # Learning filter: rebuilt from the stored samples (seeded from samples/*.txt on first run)
         seeded = load_seed_samples(self.store)
         if seeded:
@@ -920,6 +1231,10 @@ class Guard:
     # -- common --
     async def log_event(self, ctx: ContextTypes.DEFAULT_TYPE, text: str,
                         reply_markup: InlineKeyboardMarkup | None = None) -> None:
+        pending = _DRY_RUN_PENDING.get()
+        if pending:  # dry run: say what the bot would have done, then the usual details
+            _DRY_RUN_PENDING.set(())
+            text = DRY_RUN_PREFIX + html.escape(", ".join(dict.fromkeys(pending))) + "\n" + text
         log.info(re.sub(r"<[^>]+>", "", text))
         # Machine-readable event log for external monitoring (includes user ids)
         try:
@@ -961,7 +1276,10 @@ class Guard:
         except TelegramError:
             return False
 
-    async def notify(self, ctx, message: Message, text: str) -> None:
+    async def notify(self, ctx, message: Message, text: str, warning: bool = True) -> None:
+        """Short-lived notice in the group. Warnings to members are not posted in dry-run mode."""
+        if warning and self.dry_run:
+            return
         try:
             m = await ctx.bot.send_message(self.group, text, parse_mode=ParseMode.HTML,
                                            message_thread_id=message.message_thread_id if message.is_topic_message else None)
@@ -970,30 +1288,84 @@ class Guard:
             log.warning("Could not post notice: %s", e)
 
     async def _delete_job(self, ctx) -> None:
-        try:
-            await ctx.bot.delete_message(self.group, ctx.job.data)
-        except TelegramError:
-            pass
+        await self.delete_own(ctx, ctx.job.data)
 
-    async def delete(self, message: Message) -> None:
+    # -- destructive actions --
+    # Every delete, ban, kick, mute, join-request decline, raid lock and file repost goes through
+    # act(), so dry-run mode is decided in this one place. Calls that only undo or grant something
+    # (unban, approve, unmute) and deleting the bot's own notices are not gated.
+    async def act(self, what: str, call, *args, **kwargs) -> bool:
+        """Makes a destructive Telegram call; in dry-run mode only notes that `what` would have been
+        done (the next log entry starts with it). Returns True if the call was made."""
+        if self.dry_run:
+            _DRY_RUN_PENDING.set(_DRY_RUN_PENDING.get() + (what,))
+            return False
+        await with_retry(call, *args, **kwargs)
+        return True
+
+    async def reset_dry_run(self, update: Update, ctx) -> None:
+        """Runs before every update, so dry-run notes never carry over from one update to the next."""
+        _DRY_RUN_PENDING.set(())
+
+    async def delete(self, message: Message, what: str = "delete the message") -> None:
         try:
-            await message.delete()
+            await self.act(what, message.delete)
         except TelegramError as e:
             log.warning("Could not delete message: %s", e)
+
+    async def delete_by_id(self, ctx, message_id: int, what: str = "delete the message") -> None:
+        try:
+            await self.act(what, ctx.bot.delete_message, self.group, message_id)
+        except TelegramError as e:
+            log.warning("Could not delete message %s: %s", message_id, e)
+
+    async def delete_own(self, ctx, message_id: int) -> None:
+        """Deletes one of the bot's own messages (notices, join checks, greetings)."""
+        try:
+            await ctx.bot.delete_message(self.group, message_id)
+        except TelegramError:
+            pass
 
     async def kick(self, ctx, user_id: int) -> None:
         """Removes the user without a permanent ban (they can rejoin)."""
         try:
-            await with_retry(ctx.bot.ban_chat_member, self.group, user_id)
-            await with_retry(ctx.bot.unban_chat_member, self.group, user_id, only_if_banned=True)
+            if await self.act("remove the member", ctx.bot.ban_chat_member, self.group, user_id):
+                await with_retry(ctx.bot.unban_chat_member, self.group, user_id, only_if_banned=True)
         except TelegramError as e:
             log.warning("Could not kick %s: %s", user_id, e)
 
-    async def ban(self, ctx, user_id: int) -> None:
+    async def ban(self, ctx, user_id: int) -> bool:
+        """Bans the user; returns True if the ban was made (False on an error or in dry-run mode)."""
         try:
-            await with_retry(ctx.bot.ban_chat_member, self.group, user_id, revoke_messages=True)
+            return await self.act("ban the member", ctx.bot.ban_chat_member, self.group, user_id,
+                                  revoke_messages=True)
         except TelegramError as e:
             log.warning("Could not ban %s: %s", user_id, e)
+            return False
+
+    async def restrict(self, ctx, user_id: int, permissions: ChatPermissions, until: datetime | None = None,
+                       what: str = "mute the member") -> bool:
+        """Limits what the member may do (raises TelegramError on failure)."""
+        return await self.act(what, ctx.bot.restrict_chat_member, self.group, user_id, permissions,
+                              until_date=until)
+
+    async def unrestrict(self, ctx, user_id: int) -> None:
+        """Gives the member the group's normal permissions back (raises TelegramError on failure)."""
+        chat = await with_retry(ctx.bot.get_chat, self.group)
+        await with_retry(ctx.bot.restrict_chat_member, self.group, user_id,
+                         chat.permissions or ChatPermissions(can_send_messages=True))
+
+    async def decline_request(self, ctx, user_id: int) -> None:
+        """Declines a join request. In dry-run mode the request is approved instead, so nobody is
+        kept out while the bot is only being tried."""
+        try:
+            if not await self.act("decline the join request (approved instead)",
+                                  ctx.bot.decline_chat_join_request, self.group, user_id):
+                self.passed_check.add(user_id)  # the in-group join checks would only repeat this verdict
+                await with_retry(ctx.bot.approve_chat_join_request, self.group, user_id)
+        except TelegramError as e:
+            if not already_done(e):
+                log.warning("Could not decline/approve join request %s: %s", user_id, e)
 
     async def refresh_admins(self, ctx) -> None:
         try:
@@ -1018,8 +1390,8 @@ class Guard:
                 await self.log_event(ctx, f"🤖 Bot added without permission was removed: {user_link(user)}")
             return
 
-        if user.id in self.approved:  # already passed the private check
-            self.approved.discard(user.id)
+        if user.id in self.passed_check:  # already passed the private check
+            self.passed_check.discard(user.id)
             self.store.mark_joined(user.id)
             return
 
@@ -1075,7 +1447,9 @@ class Guard:
         try:
             chat = await ctx.bot.get_chat(self.group)
             ctx.bot_data["saved_permissions"] = chat.permissions
-            await ctx.bot.set_chat_permissions(self.group, ChatPermissions.no_permissions())
+            if not await self.act("lock the group", ctx.bot.set_chat_permissions, self.group,
+                                  ChatPermissions.no_permissions()):
+                ctx.bot_data.pop("saved_permissions", None)
         except TelegramError as e:
             log.warning("Could not apply raid lock: %s", e)
         ctx.job_queue.run_once(self.unlock_group, RAID_LOCK)
@@ -1090,26 +1464,31 @@ class Guard:
             return
         user = r.from_user
         if user.is_bot:
-            await r.decline()
+            await self.decline_request(ctx, user.id)
+            await self.log_event(ctx, f"🤖 Join request from a bot account declined: {user_link(user)}")
             return
         if is_impersonation(user.full_name, user.username, brand=self.brand):
-            await with_retry(r.decline)
+            await self.decline_request(ctx, user.id)
             await self.log_event(ctx, f"🎭 Suspected admin/support impersonation, request declined: {user_link(user)} "
                                       f"(@{html.escape(user.username or '-')}). If this is a real person, add them manually.")
             return
         reason = self.bio_reason(r.bio)
         if reason:
-            await with_retry(r.decline)
+            await self.decline_request(ctx, user.id)
             await self.log_event(ctx, f"📝 Bio looks like spam ({reason}), request declined: {user_link(user)}\n"
                                       f"<i>{html.escape((r.bio or '')[:200])}</i>")
             return
         if await self.in_cas(user.id):
-            await with_retry(r.decline)
+            await self.decline_request(ctx, user.id)
             await self.log_event(ctx, f"⛔ Request from an account on the CAS blacklist declined: {user_link(user)} (<code>{user.id}</code>)")
             return
         if await self.check_raid(ctx):
-            await self.log_event(ctx, f"⏸ Raid in progress, request put on hold (an admin can approve it manually): {user_link(user)}")
-            return
+            if not self.dry_run:
+                await self.log_event(ctx, f"⏸ Raid in progress, request put on hold (an admin can approve it manually): {user_link(user)}")
+                return
+            # Dry run: report it and carry on with the normal checks
+            _DRY_RUN_PENDING.set(_DRY_RUN_PENDING.get() + ("put the join request on hold",))
+            await self.log_event(ctx, f"⏸ Raid in progress; the request continues with the normal checks: {user_link(user)}")
         # Telegram only lets the bot message a requester privately during the first 5 minutes.
         age = (datetime.now(timezone.utc) - r.date).total_seconds()
         if age < 240:
@@ -1216,12 +1595,12 @@ class Guard:
         pending["job"].schedule_removal()
         pending["reminder"].schedule_removal()
         if correct:
-            self.approved.add(user_id)
+            self.passed_check.add(user_id)
             try:
                 await with_retry(ctx.bot.approve_chat_join_request, self.group, user_id)
             except TelegramError as e:
                 if not already_done(e):
-                    self.approved.discard(user_id)
+                    self.passed_check.discard(user_id)
                     log.warning("Could not approve: %s", e)
                     await q.answer("Something went wrong, please request to join again.", show_alert=True)
                     return
@@ -1230,10 +1609,7 @@ class Guard:
                                          "To share a file, send it to me here; I'll scan it and post it to the group.")
             await self.log_event(ctx, f"✅ Passed the private join check, approved: {pending['name']}")
         else:
-            try:
-                await ctx.bot.decline_chat_join_request(self.group, user_id)
-            except TelegramError:
-                pass
+            await self.decline_request(ctx, user_id)
             await q.answer()
             await q.edit_message_caption("❌ Verification failed. You can tap Join again any time to retry.")
             await self.log_event(ctx, f"❌ Wrong answer {CAPTCHA_ATTEMPTS} times in the private join check, request declined: {pending['name']}")
@@ -1244,10 +1620,7 @@ class Guard:
         if not pending:
             return
         pending["reminder"].schedule_removal()
-        try:
-            await ctx.bot.decline_chat_join_request(self.group, user_id)
-        except TelegramError:
-            pass
+        await self.decline_request(ctx, user_id)
         try:
             await ctx.bot.edit_message_caption(
                 pending["chat"], pending["message"],
@@ -1260,15 +1633,22 @@ class Guard:
         permissions = ctx.bot_data.pop("saved_permissions", None)
         if permissions:
             try:
-                await ctx.bot.set_chat_permissions(self.group, permissions)
+                await self.act("lift the raid lock", ctx.bot.set_chat_permissions, self.group, permissions)
             except TelegramError as e:
                 log.warning("Could not lift the lock: %s", e)
         self.locked = False
-        await self.log_event(ctx, "✅ Raid lock lifted, the group is back to normal.")
+        await self.log_event(ctx, "✅ Raid window over (dry run: the group was never locked)." if self.dry_run
+                             else "✅ Raid lock lifted, the group is back to normal.")
 
     async def start_captcha(self, ctx, user) -> None:
         try:
-            await with_retry(ctx.bot.restrict_chat_member, self.group, user.id, ChatPermissions.no_permissions())
+            if not await self.restrict(ctx, user.id, ChatPermissions.no_permissions(),
+                                       what="mute the newcomer and post the in-group join check"):
+                # Dry run: no in-group check (it would mute a real member); treat them as joined
+                self.store.mark_joined(user.id)
+                await self.log_event(ctx, f"👋 Joined the group: {user_link(user)}")
+                self.queue_welcome(ctx, user)
+                return
         except TelegramError as e:
             log.warning("Could not restrict new member: %s", e)
             return
@@ -1315,14 +1695,9 @@ class Guard:
                 log.warning("Could not send the new check image: %s", e)
             return
         pending["job"].schedule_removal()
-        try:
-            await ctx.bot.delete_message(self.group, pending["message"])
-        except TelegramError:
-            pass
+        await self.delete_own(ctx, pending["message"])
         if correct:
-            chat = await with_retry(ctx.bot.get_chat, self.group)
-            permissions = chat.permissions or ChatPermissions(can_send_messages=True)
-            await with_retry(ctx.bot.restrict_chat_member, self.group, user_id, permissions)
+            await self.unrestrict(ctx, user_id)
             self.store.mark_joined(user_id)
             await q.answer("Welcome aboard! ⚓ Please read the pinned rules.")
             await self.log_event(ctx, f"✅ Passed the join check: {pending['name']}")
@@ -1336,10 +1711,7 @@ class Guard:
         pending = self.captcha.pop(user_id, None)
         if not pending:
             return
-        try:
-            await ctx.bot.delete_message(self.group, pending["message"])
-        except TelegramError:
-            pass
+        await self.delete_own(ctx, pending["message"])
         await self.kick(ctx, user_id)
         await self.log_event(ctx, f"⌛ Did not solve the join check in time, removed: {pending['name']}")
 
@@ -1372,10 +1744,7 @@ class Guard:
             log.warning("Could not send welcome message: %s", e)
             return
         if previous:  # don't let the group fill up with greetings: delete the previous one
-            try:
-                await ctx.bot.delete_message(self.group, previous)
-            except TelegramError:
-                pass
+            await self.delete_own(ctx, previous)
         if self.newcomers:  # more than 20 piled up: the rest go in the next round
             self.welcome_job = ctx.job_queue.run_once(self.send_welcome, WELCOME_DELAY)
 
@@ -1407,7 +1776,7 @@ class Guard:
         moderator = m.from_user
         if moderator.id not in self.admins:
             await self.refresh_admins(ctx)
-        await self.delete(m)  # don't leave the command in the group
+        await self.delete(m, "delete the command message")  # don't leave the command in the group
         if moderator.id not in self.admins:
             return  # attempts by non-admins are silently ignored
 
@@ -1426,10 +1795,11 @@ class Guard:
                 await self.log_event(ctx, f"♻️ Could not lift ban <code>{user_id}</code>: {html.escape(str(e))}")
             return
         if not target:
-            await self.notify(ctx, m, f"{user_link(moderator)}, reply to the member's message, then type /{command}.")
+            await self.notify(ctx, m, f"{user_link(moderator)}, reply to the member's message, then type /{command}.",
+                              warning=False)
             return
         if target.is_bot or target.id in self.admins:
-            await self.notify(ctx, m, "Admins and bots can't be moderated with commands.")
+            await self.notify(ctx, m, "Admins and bots can't be moderated with commands.", warning=False)
             return
 
         reason = " ".join(args) or "no reason given"
@@ -1450,7 +1820,8 @@ class Guard:
             await self.log_event(ctx, f"✅ Warning removed, {n}/{WARN_LIMIT} left: {user_link(target)} (by {user_link(moderator)})")
         elif command == "warns":
             n = self.store.warning_count(target.id)
-            await self.notify(ctx, m, f"{user_link(target)} has {n}/{WARN_LIMIT} warnings (last 30 days).")
+            await self.notify(ctx, m, f"{user_link(target)} has {n}/{WARN_LIMIT} warnings (last 30 days).",
+                              warning=False)
         elif command == "mute":
             duration = parse_duration(args[0] if args else None)
             if duration is None:  # first word isn't a duration: it's all reason
@@ -1461,9 +1832,7 @@ class Guard:
             await self.notify(ctx, m, f"🔇 {user_link(target)} was muted for {format_duration(duration)}.")
             await self.log_event(ctx, f"🔇 Muted for {format_duration(duration)}: {user_link(target)} — {html.escape(reason)} (by {user_link(moderator)})")
         elif command == "unmute":
-            chat = await with_retry(ctx.bot.get_chat, self.group)
-            await with_retry(ctx.bot.restrict_chat_member, self.group, target.id,
-                             chat.permissions or ChatPermissions(can_send_messages=True))
+            await self.unrestrict(ctx, target.id)
             await self.notify(ctx, m, f"🔊 {user_link(target)} can talk again.")
             await self.log_event(ctx, f"🔊 Mute lifted: {user_link(target)} (by {user_link(moderator)})")
         elif command == "ban":
@@ -1482,6 +1851,7 @@ class Guard:
             text = reply.text or reply.caption or ""
             await self.delete(reply)
             await self.ban(ctx, target.id)
+            self.store.unapprove(target.id)  # trusted no more
             action_id = self.store.add_action(target.id, self.group, text, "/spam by an admin")
             learned = learn_sample(self.store, self.classifier, text, "spam", moderator.id, action_id)
             note = "learned as spam" if learned else ("already known as spam" if text.strip() else "no text to learn")
@@ -1508,8 +1878,12 @@ class Guard:
             except TelegramError as e:
                 log.warning("Could not lift ban %s: %s", action["user_id"], e)
             self.violations.pop(action["user_id"], None)  # the deletions that led here were mistakes
-            changed = learn_sample(self.store, self.classifier, action["text"], "ham", presser.id, action["id"])
-            note = f"✅ Not spam, decided by {user_link(presser)}: ban lifted (if any), learned as a normal message."
+            newly_approved = not self.store.is_approved(action["user_id"])
+            self.store.approve(action["user_id"])  # an admin vouched for them: skip the error-prone checks
+            learned = learn_sample(self.store, self.classifier, action["text"], "ham", presser.id, action["id"])
+            changed = learned or newly_approved
+            note = (f"✅ Not spam, decided by {user_link(presser)}: ban lifted (if any), "
+                    f"{'learned as a normal message, ' if learned else ''}member approved.")
         else:
             changed = learn_sample(self.store, self.classifier, action["text"], "spam", presser.id, action["id"])
             note = f"🚫 Spam, confirmed by {user_link(presser)}: learned."
@@ -1537,7 +1911,7 @@ class Guard:
             return
         in_group = chat.id == self.group
         if in_group:
-            await self.delete(m)  # don't leave the command in the group
+            await self.delete(m, "delete the command message")  # don't leave the command in the group
         if not await self.is_group_admin(ctx, m.from_user.id):
             if not in_group:
                 await m.reply_text("Sorry, only the group admins can use this command.")
@@ -1550,14 +1924,15 @@ class Guard:
                 f"Samples: {counts['spam']} spam, {counts['ham']} normal\n"
                 f"Threshold: {self.cfg.get('classifier_threshold') or CLASSIFIER_THRESHOLD:.0%}")
         if in_group:
-            await self.notify(ctx, m, text)
+            await self.notify(ctx, m, text, warning=False)
         else:
             await m.reply_text(text, parse_mode=ParseMode.HTML)
 
     async def mute(self, ctx, user_id: int, seconds: int) -> None:
         try:
-            await with_retry(ctx.bot.restrict_chat_member, self.group, user_id, ChatPermissions.no_permissions(),
-                             until_date=datetime.now(timezone.utc) + timedelta(seconds=seconds))
+            await self.restrict(ctx, user_id, ChatPermissions.no_permissions(),
+                                until=datetime.now(timezone.utc) + timedelta(seconds=seconds),
+                                what=f"mute the member for {format_duration(seconds)}")
         except TelegramError as e:
             log.warning("Could not mute %s: %s", user_id, e)
 
@@ -1568,10 +1943,11 @@ class Guard:
             return
         reporter = m.from_user
         target = m.reply_to_message
-        await self.delete(m)  # don't leave the command message in the group
+        await self.delete(m, "delete the command message")  # don't leave the command message in the group
         # In forum groups a message without a reply "replies" to the topic's opening message; that isn't a report
         if not target or target.forum_topic_created:
-            await self.notify(ctx, m, f"{user_link(reporter)}, reply to the message you want to report and type /report.")
+            await self.notify(ctx, m, f"{user_link(reporter)}, reply to the message you want to report and type /report.",
+                              warning=False)
             return
         now = time.time()
         last = self.last_report.get(reporter.id, 0)
@@ -1586,7 +1962,7 @@ class Guard:
             log.warning("Could not forward the reported message: %s", e)
         await self.log_event(ctx, f"🚩 <b>Report</b>: {user_link(reporter)} reported → "
                                   f"{user_link(author) if author else 'unknown'}\n{link}")
-        await self.notify(ctx, m, "✅ Thanks, the admins have been notified.")
+        await self.notify(ctx, m, "✅ Thanks, the admins have been notified.", warning=False)
 
     # -- weekly content: new releases of popular open-source projects (GitHub) --
     async def weekly_releases(self, ctx) -> None:
@@ -1656,7 +2032,7 @@ class Guard:
     # -- heartbeat: is the guard running? (an external watchdog can check this message's timestamp) --
     async def heartbeat(self, ctx) -> None:
         now = datetime.now(timezone.utc)
-        text = (f"🟢 <b>{html.escape(self.title)} is online</b>\n"
+        text = (f"🟢 <b>{html.escape(self.title)} is online</b>{' (🧪 dry run)' if self.dry_run else ''}\n"
                 f"Last heartbeat: {now:%Y-%m-%d %H:%M} UTC\n"
                 f"<i>Updated every 5 minutes. If this stops updating, the guard is offline.</i>\n"
                 f"<code>HEARTBEAT:{int(now.timestamp())}</code>")
@@ -1682,7 +2058,7 @@ class Guard:
     async def on_service_message(self, update: Update, ctx) -> None:
         # Clean up the "X joined / left the group" clutter
         if update.effective_chat and update.effective_chat.id == self.group and update.effective_message:
-            await self.delete(update.effective_message)
+            await self.delete(update.effective_message, "delete the join/leave notice")
 
     # -- messages --
     async def on_message(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1697,12 +2073,13 @@ class Guard:
             return
         if not user or user.is_bot or user.id in self.admins or m.sender_chat:
             return
+        self.store.mark_posted(user.id)  # reaction-only accounts are judged differently (on_reaction)
 
         # A member who later renames themselves to "Admin/Support": muted and reported to admins
         if is_impersonation(user.full_name, user.username, brand=self.brand):
             await self.delete(m)
             try:
-                await with_retry(ctx.bot.restrict_chat_member, self.group, user.id, ChatPermissions.no_permissions())
+                await self.restrict(ctx, user.id, ChatPermissions.no_permissions())
             except TelegramError as e:
                 log.warning("Could not mute impersonator: %s", e)
             await self.log_event(ctx, f"🎭 <b>Admin/support impersonation</b>: {user_link(user)} (@{html.escape(user.username or '-')}) "
@@ -1718,9 +2095,17 @@ class Guard:
         if await self.check_flood(ctx, m, user):
             return
 
+        text = m.text or m.caption or ""
+        if await self.check_duplicates(ctx, m, user, text):  # applies to approved members too
+            return
+
         links = extract_links(m)
         file = m.document or m.audio or m.video
         new = self.store.is_new(user.id)
+        # Approved (trusted) members skip the checks that are error-prone on normal chat: the text
+        # rules, the learning filter and the evasion checks. Link, file, invite, impersonation,
+        # flood and duplicate checks apply to everyone.
+        approved = self.store.is_approved(user.id)
 
         if new and (links or file):
             await self.delete(m)
@@ -1728,19 +2113,26 @@ class Guard:
             await self.log_event(ctx, f"🕒 New member's link/file deleted: {user_link(user)}")
             return
 
-        # Scam text without links, and mass mentions
-        text = m.text or m.caption or ""
-        score = spam_score(text)
+        # Scam text without links, and mass mentions. Letter-spaced words ("D M  m e") are joined
+        # back together first, so spacing a phrase out doesn't get it past the rules.
+        joined = join_spaced_letters(text)
+        score = 0 if approved else max(spam_score(text), spam_score(joined))
         mentions = sum(1 for e in (m.entities or []) + (m.caption_entities or [])
                        if e.type in (MessageEntity.MENTION, MessageEntity.TEXT_MENTION))
         if score >= (SPAM_THRESHOLD_NEW if new else SPAM_THRESHOLD) or mentions > MASS_MENTION_LIMIT:
             await self.delete(m)
-            reason = f"mass mention ({mentions})" if mentions > MASS_MENTION_LIMIT else f"spam score {score}"
+            if mentions > MASS_MENTION_LIMIT:
+                reason = f"mass mention ({mentions})"
+            else:
+                reason = f"spam score {score}" + (" in letter-spaced text" if score > spam_score(text) else "")
             action_id = self.store.add_action(user.id, self.group, text, reason)
             await self.notify(ctx, m, f"{user_link(user)}, your message looked like spam and was removed.")
             await self.log_event(ctx, f"📵 Spam message deleted ({reason}): {user_link(user)}\n<i>{html.escape(text[:200])}</i>",
                                  self.learn_keyboard(action_id))
             await self.count_violation(ctx, user, action_id)
+            return
+
+        if not approved and await self.check_evasion(ctx, m, user, text):
             return
 
         for link in links:
@@ -1768,8 +2160,8 @@ class Guard:
                 return
 
         # Learning filter: what the rules above let through, judged by what the admins taught the bot
-        if self.cfg.get("learning_filter", True):
-            probability = self.classifier.spam_probability(text)
+        if self.cfg.get("learning_filter", True) and not approved:
+            probability = self.classifier.spam_probability(joined)
             threshold = self.cfg.get("classifier_threshold") or CLASSIFIER_THRESHOLD
             if new:
                 threshold = max(0.5, threshold - (CLASSIFIER_THRESHOLD - CLASSIFIER_THRESHOLD_NEW))
@@ -1794,6 +2186,98 @@ class Guard:
                 await self.delete(m)
                 await self.notify(ctx, m, f"{user_link(user)}, file sharing is paused while the scanner is offline. Please share a GitHub/Gist link.")
                 await self.log_event(ctx, f"📁 Scanner offline, file deleted: {user_link(user)} → <code>{html.escape(m.document.file_name or '')}</code>")
+                return
+        if not approved:
+            await self.track_member(ctx, m, user, text, new, scanning=bool(links and self.vt) or bool(m.document))
+
+    async def check_duplicates(self, ctx, m: Message, user, text: str) -> bool:
+        """The same text from one member again and again: the repeats are deleted (the first copy stays)."""
+        repeats = self.duplicates.add(user.id, duplicate_key(text), m.message_id, m.date.timestamp())
+        if not repeats:
+            return False
+        for message_id in repeats:
+            await self.delete_by_id(ctx, message_id, "delete the repeated messages")
+        limit, window = self.duplicates.limit, int(self.duplicates.window)
+        action_id = self.store.add_action(user.id, self.group, text, "duplicate message")
+        await self.notify(ctx, m, f"{user_link(user)}, please don't post the same message again and again.")
+        await self.log_event(ctx, f"♊ Repeated message deleted ({len(repeats)} {'copy' if len(repeats) == 1 else 'copies'}; "
+                                  f"same text {limit}+ times within {format_duration(window)}): {user_link(user)}\n"
+                                  f"<i>{html.escape(text[:200])}</i>", self.learn_keyboard(action_id))
+        await self.count_violation(ctx, user, action_id)
+        return True
+
+    async def check_evasion(self, ctx, m: Message, user, text: str) -> bool:
+        """Filter-evasion tricks (only checked for members who are not approved): words that mix
+        Latin with lookalike Cyrillic/Greek letters, and long runs of letter-spaced text."""
+        found = None
+        if self.cfg.get("mixed_script_check", True):
+            words = list(dict.fromkeys(mixed_script_words(text)))[:5]
+            if words:
+                # Underline the lookalike letters: in the log they would otherwise look like Latin ones
+                shown = ", ".join("".join(f"<u>{html.escape(c)}</u>" if _script(c) in ("cyrillic", "greek")
+                                          else html.escape(c) for c in w) for w in words)
+                found = ("mixed-script word", shown + " (lookalike letters underlined)")
+        if not found and self.cfg.get("letter_spacing_check", True):
+            run = spaced_letter_run(text)
+            if run:
+                found = ("letter-spaced text", html.escape(run[:100]))
+        if not found:
+            return False
+        kind, detail = found
+        await self.delete(m)
+        action_id = self.store.add_action(user.id, self.group, text, f"filter evasion: {kind}")
+        await self.notify(ctx, m, f"{user_link(user)}, your message was removed (disguised text).")
+        await self.log_event(ctx, f"🥸 Filter evasion, message deleted ({kind}: {detail}): {user_link(user)}\n"
+                                  f"<i>{html.escape(text[:200])}</i>", self.learn_keyboard(action_id))
+        await self.count_violation(ctx, user, action_id)
+        return True
+
+    async def track_member(self, ctx, m: Message, user, text: str, new: bool, scanning: bool) -> None:
+        """After a message from a not-yet-approved member passed every check: counts it towards
+        approval, or, if it is short, towards the "probing" warning for members in their first day."""
+        if is_short_message(text):
+            limit = self.cfg.get("short_probe_limit", SHORT_PROBE_LIMIT)
+            if limit and new and self.short_probes.add(user.id, m.date.timestamp()) == limit + 1:
+                await self.log_event(ctx, f"🔎 Possible filter probing: {user_link(user)} sent more than {limit} short "
+                                          f"messages or media without a caption in their first 24 hours (nothing deleted).")
+            return
+        if scanning:  # links or files still being scanned don't count as clean yet
+            return
+        count = self.store.add_clean(user.id)
+        if should_approve(count, self.cfg.get("approve_after", APPROVE_AFTER), new):
+            self.store.approve(user.id)
+            await self.log_event(ctx, f"🤝 Approved after {count} clean messages: {user_link(user)}. The text rules and "
+                                      f"the learning filter no longer apply to them; /spam removes the approval.")
+
+    async def on_reaction(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+        """Accounts that only add reactions, many of them, without ever posting: typical bot behaviour."""
+        r = update.message_reaction
+        limit = self.cfg.get("reactions_limit", REACTIONS_LIMIT)
+        if not r or r.chat.id != self.group or not r.user or r.user.is_bot or not limit:
+            return
+        user = r.user
+        added = added_reactions(r.old_reaction, r.new_reaction)
+        if not added or user.id in self.admins or self.store.is_approved(user.id) or self.store.has_posted(user.id):
+            return
+        count = self.reactions.add(user.id, r.date.timestamp(), added)
+        if count <= limit:
+            return
+        self.reactions.clear(user.id)
+        window = format_duration(int(self.reactions.window))
+        if not self.store.joined_while_running(user.id):
+            # Joined before the bot was set up: could be a long-time lurker, so only tell the admins
+            await self.log_event(ctx, f"👀 {count} reactions within {window} from a member who never posted: "
+                                      f"{user_link(user)} (<code>{user.id}</code>). Not banned, because they joined "
+                                      f"before the guard was running.")
+            return
+        if await self.is_group_admin(ctx, user.id):
+            return
+        await self.ban(ctx, user.id)
+        self.store.unapprove(user.id)
+        action_id = self.store.add_action(user.id, self.group, "", f"reaction spam ({count} reactions)")
+        await self.log_event(ctx, f"⛔ Reaction spam, banned: {user_link(user)} (<code>{user.id}</code>) added "
+                                  f"{count} reactions within {window} without posting a message.",
+                             self.learn_keyboard(action_id))
 
     async def check_flood(self, ctx, m: Message, user) -> bool:
         # Use the message's own timestamp, so messages queued while the bot was offline
@@ -1807,13 +2291,7 @@ class Guard:
             return False
         times.clear()
         await self.delete(m)
-        try:
-            await ctx.bot.restrict_chat_member(
-                self.group, user.id, ChatPermissions.no_permissions(),
-                until_date=datetime.now(timezone.utc) + timedelta(seconds=FLOOD_MUTE),
-            )
-        except TelegramError as e:
-            log.warning("Could not mute: %s", e)
+        await self.mute(ctx, user.id, FLOOD_MUTE)
         await self.notify(ctx, m, f"{user_link(user)} was muted for {FLOOD_MUTE // 60} minutes (flooding).")
         await self.log_event(ctx, f"🌊 Flooding, muted for {FLOOD_MUTE // 60} min: {user_link(user)}")
         return True
@@ -1829,6 +2307,7 @@ class Guard:
         if len(entries) >= VIOLATIONS_BEFORE_BAN:
             entries.clear()
             await self.ban(ctx, user.id)
+            self.store.unapprove(user.id)
             await self.log_event(ctx, f"⛔ {VIOLATIONS_BEFORE_BAN} violations within 24 hours, banned: {user_link(user)}",
                                  self.learn_keyboard(action_id))
 
@@ -1880,9 +2359,11 @@ class Guard:
             await self.notify(ctx, m, f"{user_link(user)}, files over 20 MB can't be scanned. Please share a GitHub/Drive link instead.")
             await self.log_event(ctx, f"📦 File over 20 MB deleted: {user_link(user)} → <code>{html.escape(name)}</code>")
             return
-        waiting = await ctx.bot.send_message(
-            self.group, f"🔍 Scanning <code>{html.escape(name)}</code> from {user_link(user)}…", parse_mode=ParseMode.HTML,
-            message_thread_id=m.message_thread_id if m.is_topic_message else None)
+        waiting = None
+        if not self.dry_run:  # the file stays visible in a dry run, so no "scanning" note either
+            waiting = await ctx.bot.send_message(
+                self.group, f"🔍 Scanning <code>{html.escape(name)}</code> from {user_link(user)}…",
+                parse_mode=ParseMode.HTML, message_thread_id=m.message_thread_id if m.is_topic_message else None)
         try:
             tg_file = await doc.get_file()
             buf = io.BytesIO()
@@ -1891,10 +2372,8 @@ class Guard:
         except Exception as e:
             log.warning("Could not scan file: %s", e)
             result = None
-        try:
-            await waiting.delete()
-        except TelegramError:
-            pass
+        if waiting is not None:
+            await self.delete_own(ctx, waiting.message_id)
 
         if result is None:
             await self.notify(ctx, m, f"{user_link(user)}, <code>{html.escape(name)}</code> couldn't be verified, so it wasn't posted. Try again later or share a link.")
@@ -1909,9 +2388,9 @@ class Guard:
         caption = f"📎 Shared by {user_link(user)} · ✅ VirusTotal: {malicious}/{total}"
         if m.caption:
             caption += "\n\n" + html.escape(m.caption)
-        await ctx.bot.send_document(
-            self.group, doc.file_id, caption=caption[:1024], parse_mode=ParseMode.HTML,
-            message_thread_id=m.message_thread_id if m.is_topic_message else None)
+        await self.act("repost the file with a scanned note", ctx.bot.send_document,
+                       self.group, doc.file_id, caption=caption[:1024], parse_mode=ParseMode.HTML,
+                       message_thread_id=m.message_thread_id if m.is_topic_message else None)
         await self.log_event(ctx, f"📎 File clean ({malicious}/{total}), posted: {user_link(user)} → <code>{html.escape(name)}</code>")
 
     # -- private file submission --
@@ -2004,8 +2483,9 @@ class Guard:
                 return
             malicious, total = result
             if malicious >= VT_MALICIOUS_THRESHOLD:
-                await self.ban(ctx, user.id)
-                await m.reply_text(f"⚠️ This file was flagged as malicious. You have been removed from {self.name}.")
+                banned = await self.ban(ctx, user.id)
+                await m.reply_text("⚠️ This file was flagged as malicious."
+                                   + (f" You have been removed from {self.name}." if banned else ""))
                 await self.log_event(ctx, f"☣️ <b>Malicious file sent in private</b> ({malicious}/{total}), sender banned: {user_link(user)} → <code>{html.escape(name)}</code>")
                 return
             # VirusTotal tags: encrypted (including 7z/rar) or Office document with macros
@@ -2026,8 +2506,12 @@ class Guard:
             caption = f"📎 Shared by {user_link(user)} · ✅ VirusTotal: {malicious}/{total}"
             if m.caption:
                 caption += "\n\n" + html.escape(m.caption)
-            await ctx.bot.send_document(self.group, doc.file_id, caption=caption[:1024], parse_mode=ParseMode.HTML)
-            await m.reply_text(f"✅ Clean ({malicious}/{total}). Posted to {self.name}.")
+            if await self.act("post the file to the group", ctx.bot.send_document, self.group, doc.file_id,
+                              caption=caption[:1024], parse_mode=ParseMode.HTML):
+                await m.reply_text(f"✅ Clean ({malicious}/{total}). Posted to {self.name}.")
+            else:
+                await m.reply_text(f"✅ Clean ({malicious}/{total}). The bot is in test mode, so it wasn't posted; "
+                                   f"please share it in the group yourself.")
             await self.log_event(ctx, f"📎 Private file clean ({malicious}/{total}), posted to the group: {user_link(user)} → <code>{html.escape(name)}</code>")
         finally:
             self.dm_scanning.discard(user.id)
@@ -2056,9 +2540,15 @@ class Guard:
         counts = self.store.sample_counts()
         learning = (f"{'on' if self.classifier.active else 'waiting for samples'} "
                     f"({counts['spam']} spam / {counts['ham']} normal samples)") if self.cfg.get("learning_filter", True) else "off"
+        dry = ("\n\n🧪 <b>DRY RUN</b>: nothing is deleted, nobody is banned, muted or declined. Entries "
+               "starting with “DRY RUN — would have” show what the bot would have done.") if self.dry_run else ""
+        if self.dry_run:
+            log.warning("DRY RUN: no destructive actions will be taken, only logged")
         try:
             await app.bot.send_message(self.cfg["log_channel_id"],
-                                       f"⚓ {self.title} started. VirusTotal: {status}. Learning filter: {learning}")
+                                       f"⚓ {html.escape(self.title)} started. VirusTotal: {status}. "
+                                       f"Learning filter: {learning}{dry}",
+                                       parse_mode=ParseMode.HTML)
         except TelegramError as e:
             log.warning("Could not post the startup message: %s", e)
         log.info("Guard running. Admins: %s", self.admins)
@@ -2076,15 +2566,20 @@ class Guard:
 
 def main() -> None:
     cfg = load_config()
+    set_data_dir(resolve_data_dir(cfg))
     guard = Guard(cfg)
     # Generous timeouts for slow or unstable connections
     app = (Application.builder().token(cfg["bot_token"])
            .connect_timeout(20).read_timeout(30).write_timeout(60).pool_timeout(20)
            .get_updates_connect_timeout(20).get_updates_read_timeout(40)
            .post_init(guard.on_startup).build())
+    app.add_handler(TypeHandler(Update, guard.reset_dry_run), group=-1)  # runs before every other handler
     app.add_handler(ChatMemberHandler(guard.on_member_update, ChatMemberHandler.CHAT_MEMBER))
     app.add_handler(ChatMemberHandler(guard.on_my_member_update, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(ChatJoinRequestHandler(guard.on_join_request))
+    # Reaction updates only reach bots that are admins of the group
+    app.add_handler(MessageReactionHandler(guard.on_reaction,
+                                           message_reaction_types=MessageReactionHandler.MESSAGE_REACTION_UPDATED))
     app.add_handler(CallbackQueryHandler(guard.on_captcha_answer, pattern=r"^cap:\d+:[0-3]$"))
     app.add_handler(CallbackQueryHandler(guard.on_dm_captcha_answer, pattern=r"^dm:\d+:[0-3]$"))
     app.add_handler(CallbackQueryHandler(guard.on_learn_button, pattern=r"^lrn:\d+:[sh]$"))
@@ -2102,6 +2597,8 @@ def main() -> None:
     # (Telegram keeps them for 24 hours) are processed at startup, so malicious links posted
     # during downtime still get cleaned up.
     # bootstrap_retries=-1: if there is no connection at startup, keep retrying instead of crashing
+    # allowed_updates=ALL_TYPES includes "message_reaction" and "chat_member", which Telegram only
+    # sends when they are asked for explicitly.
     app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=False, bootstrap_retries=-1)
 
 

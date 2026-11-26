@@ -34,6 +34,20 @@ so if the bot is down, requests simply wait and no files get in.
 - **Learning spam filter**: a dependency-free Naive Bayes classifier that learns from your admins
   (see [Teaching the bot](#teaching-the-bot)). It ships with a few dozen example messages in
   `samples/` and catches spam the fixed rules miss, with a probability shown in the log channel.
+- **Approved members**: after 5 clean messages (outside their first 24 hours) a member is
+  trusted and skips the checks that can misfire on normal chat (text rules, learning filter,
+  evasion checks). Link, file, invite, impersonation, flood and duplicate checks still apply.
+  "Not spam" in the log channel approves a member; `/spam` takes the approval away.
+- **Evasion checks**: the same text posted again and again (the repeats are deleted),
+  letter-spaced words ("f r e e  m o n e y", which the text rules also see joined back
+  together), and words that hide Cyrillic/Greek lookalike letters among Latin ones ("free" with
+  a Cyrillic "e"; lookalikes are mapped to Latin before every text check). Fully Cyrillic or
+  Greek messages and sentences that mix languages word by word are not affected.
+- **Reaction spam**: accounts that add more than 10 reactions in an hour without ever posting
+  are banned (typical bot behaviour). Members who joined before the bot was running are only
+  reported. New members who send lots of tiny messages in their first day are reported too.
+- **Dry-run mode**: try the bot on an existing group without it deleting or banning anything
+  (see [Try it safely first](#try-it-safely-first)).
 - **Link checks**: shortened links, invites to other groups, punycode and lookalike domains are
   removed. Other links are checked on VirusTotal, and links to domains registered in the last
   14 days (via RDAP) are removed when VirusTotal doesn't know them yet. Well-known developer sites
@@ -62,6 +76,7 @@ so if the bot is down, requests simply wait and no files get in.
    the bot. Topics (forum mode) are supported but not required.
 3. **Make the bot an admin** of the group with these rights: delete messages, ban users and
    invite users via link (needed to approve join requests). It doesn't need the right to add admins.
+   Telegram only sends reaction updates to admin bots, so the reaction-spam check needs this too.
 4. **Create a private log channel** and add the bot as an admin that can post and edit messages.
 5. **Find the ids** of the group and the channel (they start with `-100`), for example by
    forwarding a message from each to an id bot.
@@ -93,11 +108,42 @@ so if the bot is down, requests simply wait and no files get in.
 | `conversation_starters` | no | Monday/Friday prompts (default `true`) |
 | `learning_filter` | no | Delete messages the learning filter scores as spam (default `true`); `/spam` and the log buttons keep working when it is off |
 | `classifier_threshold` | no | Spam probability at which a message is deleted, above 0.5 and at most 1.0 (default `0.95`; 0.05 lower for members in their first 24 hours) |
+| `dry_run` | no | `true` to only report what the bot would do, without deleting, banning, muting or declining anything (default `false`); see [Try it safely first](#try-it-safely-first) |
+| `data_dir` | no | Folder for `guard.db`, `events.jsonl`, `heartbeat.json` and the logs (default: next to `guard.py`; a relative path is relative to `guard.py`). The `GUARD_DATA_DIR` environment variable takes precedence; the Docker image sets it to `/app/data` |
+| `approve_after` | no | Clean messages (15+ characters, nothing flagged) after which a member is approved (default `5`; `0` = only admins approve, with "Not spam") |
+| `duplicates_limit` | no | The same text this many times from one member deletes the repeats and counts a violation (default `3`; `0` = off; admins are exempt) |
+| `duplicates_window` | no | Time window for `duplicates_limit`, in seconds (default `3600`) |
+| `reactions_limit` | no | More reactions than this from a non-approved member who never posted means a ban (default `10`; `0` = off) |
+| `reactions_window` | no | Time window for `reactions_limit`, in seconds (default `3600`) |
+| `short_probe_limit` | no | More short messages (under 15 characters, or media without a caption) than this from a member in their first 24 hours is reported to the admins; nothing is deleted (default `4`; `0` = off) |
+| `letter_spacing_check` | no | Delete letter-spaced text (6 or more single letters in a row) from non-approved members (default `true`) |
+| `mixed_script_check` | no | Delete words that mix Latin letters with Cyrillic/Greek lookalikes, from non-approved members (default `true`) |
 | `emoji_font` | no | Path to a color emoji font for the captcha; Segoe UI Emoji, Noto Color Emoji and Apple Color Emoji are found automatically |
 | `digest_logo` | no | Path to a square image shown in the digest header |
 
 Thresholds (flood limits, raid window, spam rules, trusted domains and so on) are constants near
 the top of `guard.py`.
+
+Every new check counts a hit as a violation like the other deletions, so a single mistake never
+bans anyone: it takes 3 within 24 hours (reaction spam is the exception, see above). Their log
+entries come with the usual "Not spam" / "Spam" buttons.
+
+## Try it safely first
+
+Set `"dry_run": true` to watch what the bot would do in a group before you let it act. In dry-run
+mode it deletes nothing, bans, kicks and mutes nobody, never declines a join request, never locks
+the group for a raid and never reposts files. Every place where it would have acted writes a log
+entry instead, starting with **🧪 DRY RUN — would have:** followed by the action and the usual
+details. Warnings to members are not posted in the group either, and the startup message in the
+log channel says DRY RUN.
+
+- Join requests are still checked (including the private picture check), but a request that would
+  have been declined is approved, so real people are never kept out.
+- The log buttons and `/spam` still teach the learning filter, so you can train it while you watch.
+- The welcome message, the weekly digest and the conversation starters are still posted; turn them
+  off with their config keys if another bot already does that.
+
+When the log looks right, set `dry_run` back to `false` and restart the bot.
 
 ## Teaching the bot
 
@@ -109,7 +155,8 @@ at least 5 samples of each kind, and it ignores messages shorter than 20 charact
   sender is banned and the text is learned as spam.
 - **Buttons in the log channel**: every log entry about a message deleted as spam (by the rules or
   by the learning filter) and every repeat-offender ban comes with two buttons:
-  - **✅ Not spam (unban)** lifts the ban if there is one and learns the text as a normal message.
+  - **✅ Not spam (unban)** lifts the ban if there is one, learns the text as a normal message and
+    approves the member (see [Approved members](#features)).
   - **🚫 Spam (learn)** learns the text as spam (it is not shown when the bot already learned it).
 
   Only group admins can use the buttons. The log entry is edited to show who decided, and pressing
@@ -132,7 +179,24 @@ python guard.py
 The bot keeps pending updates when it starts, so join requests and messages that arrived while it
 was offline are still processed. Logs go to stdout and to `guard.log` (rotated nightly, 14 days
 kept). State is kept in `guard.db` (SQLite). Pin the heartbeat message in the log channel once it
-appears.
+appears. All of these files go to `data_dir` if you set one.
+
+## Run with Docker
+
+The image runs the bot as an unprivileged user; your config is mounted read-only and everything
+the bot writes (`guard.db`, `events.jsonl`, `heartbeat.json`, `guard.log`) lives in the
+`guard-data` volume, so it survives restarts and rebuilds.
+
+```bash
+cp config.example.json config.json    # then fill it in
+docker compose up -d                  # build and start (restarts automatically)
+docker compose logs -f                # follow the logs
+```
+
+The container user has uid 10001, so `config.json` must be readable by it, for example
+`chmod 644 config.json`, or keep it private with `sudo chown 10001 config.json && chmod 600 config.json`.
+After pulling a new version, run `docker compose up -d --build`. The weekly jobs use the
+container's time zone (UTC); set `TZ` in `docker-compose.yml` to change it.
 
 ## Deploying
 
@@ -153,8 +217,10 @@ python -m pytest -q
 ```
 
 The tests cover the pure helper functions (link extraction, durations, impersonation and spam
-detection, domain checks, file checks, config loading) and the learning filter (tokenizer,
-classifier, sample storage), and need no network or Telegram access.
+detection, domain checks, file checks, config loading), the learning filter (tokenizer,
+classifier, sample storage) and the behaviour and evasion checks, including a fake `Bot` that
+fails the test if dry-run mode ever makes a destructive call. They need no network or Telegram
+access.
 
 ## Contributing
 
@@ -175,8 +241,8 @@ Some good first issues (see the [issue list](https://github.com/devharborhq/tele
 ## Security
 
 - **Never commit `config.json`.** It holds your bot token and API keys; it is in `.gitignore`.
-- `guard.db`, `events.jsonl` and the logs contain member ids and message snippets. Treat them as
-  private data.
+- `guard.db`, `events.jsonl` and the logs (or the `guard-data` Docker volume) contain member ids
+  and message snippets. Treat them as private data.
 - If a token leaks, revoke it in BotFather right away.
 - Found a way past the checks? See [SECURITY.md](SECURITY.md).
 

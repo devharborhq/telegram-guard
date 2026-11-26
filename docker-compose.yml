@@ -1,0 +1,16 @@
+services:
+  guard:
+    build: .
+    image: telegram-guard
+    container_name: telegram-guard
+    restart: unless-stopped
+    volumes:
+      # Database, event log, heartbeat and logs survive restarts and rebuilds
+      - guard-data:/app/data
+      # Your config (never baked into the image); it must be readable by uid 10001
+      - ./config.json:/app/config.json:ro
+    # environment:
+    #   TZ: Europe/Berlin   # local time for the weekly digest and conversation starters (default UTC)
+
+volumes:
+  guard-data:
