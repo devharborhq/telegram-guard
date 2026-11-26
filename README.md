@@ -1,5 +1,9 @@
 # Telegram Guard
 
+[![tests](https://github.com/devharborhq/telegram-guard/actions/workflows/tests.yml/badge.svg)](https://github.com/devharborhq/telegram-guard/actions/workflows/tests.yml)
+[![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![chat on Telegram](https://img.shields.io/badge/chat-t.me%2Fdevharborhq-26A5E4?logo=telegram)](https://t.me/devharborhq)
+
 An anti-spam and safety bot for a single Telegram group, written in Python on top of
 [python-telegram-bot](https://python-telegram-bot.org/). It was built for a developer community
 and is meant to be small enough to read in one sitting: one file for the bot, one for an optional
@@ -124,7 +128,12 @@ detection, domain checks, file checks, config loading) and need no network or Te
 
 ## Contributing
 
-Contributions are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md). Some good first issues:
+Contributions are welcome, any level is fine; see [CONTRIBUTING.md](CONTRIBUTING.md). The bot is
+built and maintained by the people in [DevHarbor](https://t.me/devharborhq), a small international
+dev group on Telegram, and it guards that group every day. Come say hi there if you want to help,
+have questions or just want to see it in action.
+
+Some good first issues (see the [issue list](https://github.com/devharborhq/telegram-guard/issues)):
 
 - More spam rules, with test cases (new scam phrasing shows up all the time)
 - Tests for the async handlers using a mocked `Bot`
@@ -138,6 +147,7 @@ Contributions are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md). Some good fir
 - `guard.db`, `events.jsonl` and the logs contain member ids and message snippets. Treat them as
   private data.
 - If a token leaks, revoke it in BotFather right away.
+- Found a way past the checks? See [SECURITY.md](SECURITY.md).
 
 ## License
 

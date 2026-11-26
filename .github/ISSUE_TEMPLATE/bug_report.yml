@@ -1,0 +1,30 @@
+name: Bug report
+description: Something doesn't work the way it should
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What did the bot do, and what did you expect instead?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How to reproduce
+      description: Steps, or a sample message. Please remove real user names, ids and tokens.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Log output
+      description: Relevant lines from guard.log (remove ids and tokens).
+      render: text
+  - type: input
+    id: version
+    attributes:
+      label: Commit / version and Python version
+      placeholder: e.g. abc1234, Python 3.12
+  - type: markdown
+    attributes:
+      value: "Security problem (a way past the checks)? Please use **Security → Report a vulnerability** instead of a public issue."

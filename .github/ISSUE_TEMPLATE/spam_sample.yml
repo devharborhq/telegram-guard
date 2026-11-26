@@ -1,0 +1,16 @@
+name: Spam that got through
+description: A spam message or account the bot didn't catch
+labels: [enhancement]
+body:
+  - type: textarea
+    id: sample
+    attributes:
+      label: The spam
+      description: The message text (or the account name/bio). Replace links with example.com and remove real user names.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: How could it be caught?
+      description: Optional. A pattern, a rule, anything. Also mention normal messages that should NOT be caught by it.
