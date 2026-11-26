@@ -1,0 +1,38 @@
+# Seed normal ("ham") samples for the learning filter: one message per line, lines starting with # are skipped.
+# Ordinary developer chat, including messages that mention money, jobs, crypto or links in a legitimate way.
+Hi everyone, I'm new here, mostly writing Python and some Go at work
+Does anyone know why I get ModuleNotFoundError after installing the package with pip?
+I think your virtualenv isn't activated, try running which python first
+git rebase keeps giving me conflicts on the same file, should I just merge instead?
+You can use git rebase --onto to move only your commits, it's cleaner than a merge here
+Rust borrow checker is killing me, how do I share a Vec between two threads?
+Wrap it in an Arc<Mutex<Vec<T>>> or use channels, depends on how often you write to it
+My docker container exits immediately with code 137, any idea what that means?
+137 is usually the OOM killer, check the memory limit in your compose file
+I just pushed a small CLI tool for renaming photos by date, feedback welcome: https://example.com/photo-renamer
+Nice project! Maybe add a dry run flag so people can see what would change
+Good morning folks, anyone going to the local meetup on Thursday?
+Is there a good tutorial on async/await in Python that isn't just asyncio.sleep examples?
+The official docs for asyncio are better than they used to be, also check the trio docs for concepts
+What's the difference between a process and a thread again? I always mix them up
+Has anyone used SQLite in production for a small web app? Is WAL mode enough?
+Our team is hiring a junior backend developer, Python and Postgres, the job post is on our company careers page
+Got my first job offer as a frontend dev, salary is lower than I hoped but the team seems great
+For freelancing, how much do you usually charge per hour for a small Django project?
+I'm building a crypto price tracker as a learning project, which public API has decent rate limits?
+Does anyone here work on blockchain stuff? I want to understand how Merkle trees work in practice
+The bot deleted my message by mistake earlier, I was only asking about a wallet library for my app
+I'm reading the Bitcoin whitepaper for a cryptography class, the proof of work section is surprisingly short
+Kotlin coroutines vs RxJava for a new Android app, what would you pick in 2026?
+Thanks a lot, that fixed it! I had a trailing slash in the URL
+Can someone review my pull request? It's a small fix for the CI config
+Which Linux distro do you recommend for an old laptop with 4 GB of RAM?
+I use Neovim with a few plugins, LSP setup took me a whole weekend lol
+npm install fails with EACCES, should I use sudo or fix the permissions?
+Never use sudo with npm, set a user prefix or use nvm instead
+Happy Friday everyone 🙂 what are you working on this weekend?
+I'm trying to get into embedded, is an ESP32 a good first board?
+Our open source project got its first sponsor on GitHub, only 5 dollars a month but it made my day
+Anyone tried the new Python 3.14 free-threaded build? Curious about real benchmarks
+How do you structure tests for a FastAPI app with a database? Fixtures per test feel slow
+I wrote a blog post about profiling memory leaks in Node, here it is: https://example.com/blog/node-memory

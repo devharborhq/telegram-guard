@@ -23,6 +23,8 @@ dpkg-reconfigure -f noninteractive unattended-upgrades
 id -u "$RUN_USER" >/dev/null 2>&1 || useradd --system --home "$TARGET" --shell /usr/sbin/nologin "$RUN_USER"
 mkdir -p "$TARGET"
 cp "$SOURCE/guard.py" "$SOURCE/release_digest.py" "$SOURCE/requirements.txt" "$TARGET/"
+# Seed examples for the learning filter (only read on the first run, when guard.db has no samples)
+[ -d "$SOURCE/samples" ] && cp -r "$SOURCE/samples" "$TARGET/"
 install -m 600 "$SOURCE/config.json" "$TARGET/config.json"
 [ -f "$SOURCE/guard.db" ] && cp "$SOURCE/guard.db" "$TARGET/"
 python3 -m venv "$TARGET/venv"

@@ -19,6 +19,8 @@ What it does:
   - Link scanning: shortened links are removed; other links are checked on VirusTotal.
   - File scanning: executables are removed outright, everything else is scanned on VirusTotal;
     if clean, the bot reposts the file with a "scanned" note.
+  - Learning filter: a small Naive Bayes classifier, taught by the admins with /spam and with
+    "spam / not spam" buttons in the log channel, catches spam the fixed rules miss.
   - Every action is written to a private admin log channel.
 
 Run:     python guard.py
@@ -33,6 +35,7 @@ import html
 import io
 import json
 import logging
+import math
 import os
 import random
 import re
@@ -40,7 +43,7 @@ import sqlite3
 import sys
 import time
 import unicodedata
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlparse
@@ -152,6 +155,12 @@ def load_config(path: Path = CONFIG_PATH) -> dict:
     missing = [k for k in required if not filled(k)]
     if missing:
         sys.exit("ERROR: these fields in config.json are not filled in: " + ", ".join(missing))
+    try:
+        threshold = float(str(data.get("classifier_threshold", "")).strip() or CLASSIFIER_THRESHOLD)
+    except ValueError:
+        threshold = -1.0
+    if not 0.5 < threshold <= 1.0:
+        sys.exit("ERROR: classifier_threshold in config.json must be a number above 0.5 and at most 1.0")
     return {
         "bot_token": str(data["bot_token"]).strip(),
         "group_id": int(str(data["group_id"]).strip()),
@@ -180,6 +189,8 @@ def load_config(path: Path = CONFIG_PATH) -> dict:
         "conversation_starters": bool(data.get("conversation_starters", True)),
         "emoji_font": _opt_str(data, "emoji_font"),
         "digest_logo": _opt_str(data, "digest_logo"),
+        "learning_filter": bool(data.get("learning_filter", True)),
+        "classifier_threshold": threshold,
     }
 
 
@@ -340,6 +351,125 @@ def spam_score(text: str | None) -> int:
         return 0
     lower = text.lower()
     return sum(p for pattern, p in SPAM_PATTERNS if re.search(pattern, lower))
+
+
+# --- Learning spam filter (Naive Bayes, taught by the admins) ----------------------
+CLASSIFIER_MIN_SAMPLES = 5      # the filter stays inactive until it has this many samples of each class
+CLASSIFIER_MIN_LENGTH = 20      # shorter messages are not classified (too little to go on)
+CLASSIFIER_THRESHOLD = 0.95     # messages at or above this spam probability are deleted
+CLASSIFIER_THRESHOLD_NEW = 0.90  # stricter for new members (a custom threshold is lowered by the same 0.05)
+SAMPLES_DIR = BASE_DIR / "samples"
+SAMPLE_LABELS = ("spam", "ham")
+
+_CLS_URL = re.compile(r"(?:https?://|www\.)\S+|\b(?:[a-z0-9-]+\.)+[a-z]{2,}/\S*", re.IGNORECASE)
+_CLS_TOKEN = re.compile(r"@\w{2,}|\d+(?:[.,:]\d+)*|[^\W\d_]+(?:['’][^\W\d_]+)*|[^\w\s]")
+
+
+def _piece_tokens(piece: str) -> list[str]:
+    tokens: list[str] = []
+    letters: list[str] = []  # run of single letters ("F R E E" -> "free")
+
+    def flush() -> None:
+        if len(letters) >= 3:
+            tokens.append("".join(letters))
+        else:
+            tokens.extend(letters)
+        letters.clear()
+
+    for t in _CLS_TOKEN.findall(piece):
+        if len(t) == 1 and t.isalpha():
+            letters.append(t)
+            continue
+        flush()
+        if t[0] == "@":
+            tokens.append("<mention>")
+        elif t[0].isdigit():
+            tokens.append("<num>")
+        elif t[0].isalpha():
+            tokens.append(t)
+        elif t == "%" or unicodedata.category(t) in ("So", "Sc"):  # emoji, symbols, currency signs
+            tokens.append(t)
+    flush()
+    return tokens
+
+
+def tokenize(text: str | None) -> list[str]:
+    """Normalized word unigrams plus adjacent bigrams: NFKC + lowercase, links -> <url>,
+    numbers -> <num>, @handles -> <mention>; emoji and currency signs are kept as tokens."""
+    text = unicodedata.normalize("NFKC", text or "").lower()
+    words: list[str] = []
+    pos = 0
+    for m in _CLS_URL.finditer(text):
+        words += _piece_tokens(text[pos:m.start()]) + ["<url>"]
+        pos = m.end()
+    words += _piece_tokens(text[pos:])
+    return words + [f"{a} {b}" for a, b in zip(words, words[1:])]
+
+
+class SpamClassifier:
+    """Multinomial Naive Bayes with Laplace smoothing, computed in log space.
+
+    Each token counts once per sample ("binarized" multinomial NB, which works better on short
+    chat messages). Class priors are uniform, so a pile of spam samples alone doesn't make normal
+    messages look like spam. Tokens never seen in training are ignored."""
+
+    def __init__(self, min_samples: int = CLASSIFIER_MIN_SAMPLES, min_length: int = CLASSIFIER_MIN_LENGTH):
+        self.min_samples = min_samples
+        self.min_length = min_length
+        self.rebuild([])
+
+    def rebuild(self, samples) -> None:
+        """Starts over from an iterable of (text, label) pairs."""
+        self.tokens: dict[str, Counter] = {label: Counter() for label in SAMPLE_LABELS}
+        self.totals = {label: 0 for label in SAMPLE_LABELS}
+        self.docs = {label: 0 for label in SAMPLE_LABELS}
+        self.vocabulary: Counter = Counter()
+        for text, label in samples:
+            self.train(text, label)
+
+    def _update(self, text: str, label: str, sign: int) -> None:
+        if label not in SAMPLE_LABELS:
+            raise ValueError(f"unknown label: {label}")
+        counts = self.tokens[label]
+        for t in set(tokenize(text)):
+            counts[t] += sign
+            self.vocabulary[t] += sign
+            self.totals[label] += sign
+            if counts[t] <= 0:
+                del counts[t]
+            if self.vocabulary[t] <= 0:
+                del self.vocabulary[t]
+        self.docs[label] += sign
+
+    def train(self, text: str, label: str) -> None:
+        self._update(text, label, 1)
+
+    def forget(self, text: str, label: str) -> None:
+        """Undoes an earlier train() with the same text and label."""
+        if self.docs.get(label, 0) > 0:
+            self._update(text, label, -1)
+
+    @property
+    def active(self) -> bool:
+        return all(self.docs[label] >= self.min_samples for label in SAMPLE_LABELS)
+
+    def spam_probability(self, text: str | None) -> float | None:
+        """0..1, or None while the filter is inactive or the text is too short."""
+        if not self.active or len((text or "").strip()) < self.min_length:
+            return None
+        v = len(self.vocabulary)
+        score = {label: 0.0 for label in SAMPLE_LABELS}
+        known = 0
+        for t in set(tokenize(text)):
+            if t not in self.vocabulary:
+                continue
+            known += 1
+            for label in SAMPLE_LABELS:
+                score[label] += math.log((self.tokens[label][t] + 1) / (self.totals[label] + v))
+        if not known:
+            return 0.5
+        diff = max(-700.0, min(700.0, score["ham"] - score["spam"]))
+        return 1 / (1 + math.exp(diff))
 
 
 _LINK_PATTERN = re.compile(r"(?:https?://)?(?:[a-z0-9-]+\.)+[a-z]{2,}(?:/[^\s]*)?", re.IGNORECASE)
@@ -637,6 +767,14 @@ class Store:
         self.db.execute("CREATE TABLE IF NOT EXISTS member (user_id INTEGER PRIMARY KEY, joined_at REAL)")
         self.db.execute("CREATE TABLE IF NOT EXISTS warning (id INTEGER PRIMARY KEY AUTOINCREMENT, "
                         "user_id INTEGER, ts REAL, reason TEXT, issued_by INTEGER)")
+        # Training samples for the learning filter; action_id links a sample to the log-channel
+        # decision that created it, so pressing a button twice doesn't add it twice
+        self.db.execute("CREATE TABLE IF NOT EXISTS sample (id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT NOT NULL, "
+                        "label TEXT NOT NULL CHECK(label IN ('spam', 'ham')), added_by INTEGER, ts INTEGER, "
+                        "action_id INTEGER UNIQUE)")
+        # Recent moderation actions that log-channel buttons refer to
+        self.db.execute("CREATE TABLE IF NOT EXISTS action (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, "
+                        "chat_id INTEGER, text TEXT, reason TEXT, ts INTEGER)")
         self.db.commit()
 
     def add_warning(self, user_id: int, reason: str, issued_by: int) -> int:
@@ -667,6 +805,84 @@ class Store:
         row = self.db.execute("SELECT joined_at FROM member WHERE user_id = ?", (user_id,)).fetchone()
         return bool(row) and time.time() - row[0] < NEW_MEMBER_PERIOD
 
+    # -- learning filter samples --
+    def add_sample(self, text: str, label: str, added_by: int | None = None, action_id: int | None = None) -> int | None:
+        """Stores a sample; returns its id, or None if the same text already has this label."""
+        if self.db.execute("SELECT 1 FROM sample WHERE text = ? AND label = ?", (text, label)).fetchone():
+            return None
+        cur = self.db.execute("INSERT INTO sample (text, label, added_by, ts, action_id) VALUES (?, ?, ?, ?, ?)",
+                              (text, label, added_by, int(time.time()), action_id))
+        self.db.commit()
+        return cur.lastrowid
+
+    def sample_by_action(self, action_id: int) -> tuple[int, str, str] | None:
+        """(sample id, label, text) of the sample an action created, if any."""
+        return self.db.execute("SELECT id, label, text FROM sample WHERE action_id = ?", (action_id,)).fetchone()
+
+    def set_sample_label(self, sample_id: int, label: str) -> None:
+        self.db.execute("UPDATE sample SET label = ? WHERE id = ?", (label, sample_id))
+        self.db.commit()
+
+    def samples(self) -> list[tuple[str, str]]:
+        return self.db.execute("SELECT text, label FROM sample ORDER BY id").fetchall()
+
+    def sample_counts(self) -> dict[str, int]:
+        counts = dict.fromkeys(SAMPLE_LABELS, 0)
+        counts.update(self.db.execute("SELECT label, COUNT(*) FROM sample GROUP BY label").fetchall())
+        return counts
+
+    # -- moderation actions referenced by log-channel buttons --
+    def add_action(self, user_id: int, chat_id: int, text: str, reason: str) -> int:
+        cur = self.db.execute("INSERT INTO action (user_id, chat_id, text, reason, ts) VALUES (?, ?, ?, ?, ?)",
+                              (user_id, chat_id, text[:4000], reason, int(time.time())))
+        self.db.commit()
+        return cur.lastrowid
+
+    def get_action(self, action_id: int) -> dict | None:
+        row = self.db.execute("SELECT id, user_id, chat_id, text, reason, ts FROM action WHERE id = ?",
+                              (action_id,)).fetchone()
+        return dict(zip(("id", "user_id", "chat_id", "text", "reason", "ts"), row)) if row else None
+
+
+def learn_sample(store: Store, classifier: SpamClassifier, text: str, label: str,
+                 added_by: int | None = None, action_id: int | None = None) -> bool:
+    """Adds a sample and updates the classifier. Idempotent per action: the same decision twice
+    changes nothing, the opposite decision relabels the earlier sample. Returns True if anything changed."""
+    text = (text or "").strip()
+    if not text:
+        return False
+    if action_id is not None:
+        previous = store.sample_by_action(action_id)
+        if previous:
+            sample_id, old_label, old_text = previous
+            if old_label == label:
+                return False
+            store.set_sample_label(sample_id, label)
+            classifier.forget(old_text, old_label)
+            classifier.train(old_text, label)
+            return True
+    if store.add_sample(text, label, added_by, action_id) is None:
+        return False
+    classifier.train(text, label)
+    return True
+
+
+def load_seed_samples(store: Store, directory: Path = SAMPLES_DIR) -> int:
+    """On first run (no samples yet) loads samples/spam.txt and samples/ham.txt, one sample per line.
+    Empty lines and lines starting with # are skipped. Returns the number of samples added."""
+    if any(store.sample_counts().values()):
+        return 0
+    added = 0
+    for label in SAMPLE_LABELS:
+        path = directory / f"{label}.txt"
+        if not path.exists():
+            continue
+        for line in path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and store.add_sample(line, label) is not None:
+                added += 1
+    return added
+
 
 # --- Bot ----------------------------------------------------------------------------
 class Guard:
@@ -691,12 +907,19 @@ class Guard:
         self.newcomers: list = []
         self.welcome_job = None
         self.violations: dict[int, deque[float]] = defaultdict(deque)
+        # Learning filter: rebuilt from the stored samples (seeded from samples/*.txt on first run)
+        seeded = load_seed_samples(self.store)
+        if seeded:
+            log.info("Loaded %s seed samples for the learning filter", seeded)
+        self.classifier = SpamClassifier()
+        self.classifier.rebuild(self.store.samples())
         # Our own links don't count as external invites
         self.allowed_tme = {str(x).lower() for x in (cfg.get("group_username"), cfg.get("bot_username")) if x} | set(
             str(x).lower() for x in cfg.get("allowed_tme", []))
 
     # -- common --
-    async def log_event(self, ctx: ContextTypes.DEFAULT_TYPE, text: str) -> None:
+    async def log_event(self, ctx: ContextTypes.DEFAULT_TYPE, text: str,
+                        reply_markup: InlineKeyboardMarkup | None = None) -> None:
         log.info(re.sub(r"<[^>]+>", "", text))
         # Machine-readable event log for external monitoring (includes user ids)
         try:
@@ -709,9 +932,34 @@ class Guard:
             log.warning("Could not write event log: %s", e)
         try:
             await ctx.bot.send_message(self.cfg["log_channel_id"], text, parse_mode=ParseMode.HTML,
-                                       disable_web_page_preview=True)
+                                       disable_web_page_preview=True, reply_markup=reply_markup)
         except TelegramError as e:
             log.warning("Could not write to the log channel: %s", e)
+
+    def learn_keyboard(self, action_id: int | None) -> InlineKeyboardMarkup | None:
+        """Log-channel buttons for a spam deletion/ban: "not spam" always, "spam" unless already learned."""
+        if action_id is None:
+            return None
+        action = self.store.get_action(action_id)
+        sample = self.store.sample_by_action(action_id)
+        buttons = []
+        if not sample or sample[1] != "ham":
+            buttons.append(InlineKeyboardButton("✅ Not spam (unban)", callback_data=f"lrn:{action_id}:h"))
+        if (not sample or sample[1] != "spam") and action and (action["text"] or "").strip():
+            buttons.append(InlineKeyboardButton("🚫 Spam (learn)", callback_data=f"lrn:{action_id}:s"))
+        return InlineKeyboardMarkup([buttons]) if buttons else None
+
+    async def is_group_admin(self, ctx, user_id: int) -> bool:
+        if user_id in self.admins:
+            return True
+        await self.refresh_admins(ctx)
+        if user_id in self.admins:
+            return True
+        try:
+            member = await ctx.bot.get_chat_member(self.group, user_id)
+            return member.status in (ChatMember.ADMINISTRATOR, ChatMember.OWNER)
+        except TelegramError:
+            return False
 
     async def notify(self, ctx, message: Message, text: str) -> None:
         try:
@@ -1150,7 +1398,7 @@ class Guard:
             log.warning("Could not post conversation starter: %s", e)
 
     # -- moderator commands (admins only; as a reply to the offending message) --
-    MOD_COMMANDS = ("warn", "unwarn", "warns", "mute", "unmute", "ban", "unban", "del")
+    MOD_COMMANDS = ("warn", "unwarn", "warns", "mute", "unmute", "ban", "unban", "del", "spam")
 
     async def moderate(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         m = update.effective_message
@@ -1230,6 +1478,81 @@ class Guard:
         elif command == "del":
             await self.delete(reply)
             await self.log_event(ctx, f"🗑 Admin deleted a message: {user_link(target)} (deleted by {user_link(moderator)})")
+        elif command == "spam":
+            text = reply.text or reply.caption or ""
+            await self.delete(reply)
+            await self.ban(ctx, target.id)
+            action_id = self.store.add_action(target.id, self.group, text, "/spam by an admin")
+            learned = learn_sample(self.store, self.classifier, text, "spam", moderator.id, action_id)
+            note = "learned as spam" if learned else ("already known as spam" if text.strip() else "no text to learn")
+            await self.notify(ctx, m, f"⛔ {user_link(target)} was banned for spam.")
+            await self.log_event(ctx, f"⛔ Banned for spam: {user_link(target)} (<code>{target.id}</code>), {note} "
+                                      f"(by {user_link(moderator)})\n<i>{html.escape(text[:200])}</i>",
+                                 self.learn_keyboard(action_id))
+
+    # -- learning filter feedback: buttons under log-channel messages, /samples --
+    async def on_learn_button(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+        q = update.callback_query
+        _, action_id_s, verdict = q.data.split(":")
+        presser = q.from_user
+        if not await self.is_group_admin(ctx, presser.id):
+            await q.answer("Only group admins can use these buttons.", show_alert=True)
+            return
+        action = self.store.get_action(int(action_id_s))
+        if not action:
+            await q.answer("This action is no longer stored.", show_alert=True)
+            return
+        if verdict == "h":
+            try:
+                await with_retry(ctx.bot.unban_chat_member, self.group, action["user_id"], only_if_banned=True)
+            except TelegramError as e:
+                log.warning("Could not lift ban %s: %s", action["user_id"], e)
+            self.violations.pop(action["user_id"], None)  # the deletions that led here were mistakes
+            changed = learn_sample(self.store, self.classifier, action["text"], "ham", presser.id, action["id"])
+            note = f"✅ Not spam, decided by {user_link(presser)}: ban lifted (if any), learned as a normal message."
+        else:
+            changed = learn_sample(self.store, self.classifier, action["text"], "spam", presser.id, action["id"])
+            note = f"🚫 Spam, confirmed by {user_link(presser)}: learned."
+        if not changed:
+            await q.answer("Already recorded.")
+            return
+        await q.answer("Done, thanks!")
+        await self._append_log_note(q, note, self.learn_keyboard(action["id"]))
+        log.info("Learning filter feedback on action %s: %s by %s", action["id"], verdict, presser.id)
+
+    @staticmethod
+    async def _append_log_note(q, note: str, reply_markup: InlineKeyboardMarkup | None) -> None:
+        """Appends a decision note to a log-channel message and swaps its buttons."""
+        try:
+            original = q.message.text_html if q.message and q.message.text else ""
+            await q.edit_message_text(f"{original}\n\n{note}"[-4096:], parse_mode=ParseMode.HTML,
+                                      disable_web_page_preview=True, reply_markup=reply_markup)
+        except TelegramError as e:
+            log.warning("Could not edit the log message: %s", e)
+
+    async def samples_command(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+        m = update.effective_message
+        chat = update.effective_chat
+        if not m or not m.from_user or not chat or (chat.type != "private" and chat.id != self.group):
+            return
+        in_group = chat.id == self.group
+        if in_group:
+            await self.delete(m)  # don't leave the command in the group
+        if not await self.is_group_admin(ctx, m.from_user.id):
+            if not in_group:
+                await m.reply_text("Sorry, only the group admins can use this command.")
+            return  # in the group, attempts by non-admins are silently ignored (like the other mod commands)
+        counts = self.store.sample_counts()
+        enabled = self.cfg.get("learning_filter", True)
+        state = ("on" if self.classifier.active else f"waiting for {CLASSIFIER_MIN_SAMPLES} samples of each kind") \
+            if enabled else "off (learning_filter is false)"
+        text = (f"🧠 <b>Learning filter</b>: {state}\n"
+                f"Samples: {counts['spam']} spam, {counts['ham']} normal\n"
+                f"Threshold: {self.cfg.get('classifier_threshold') or CLASSIFIER_THRESHOLD:.0%}")
+        if in_group:
+            await self.notify(ctx, m, text)
+        else:
+            await m.reply_text(text, parse_mode=ParseMode.HTML)
 
     async def mute(self, ctx, user_id: int, seconds: int) -> None:
         try:
@@ -1413,17 +1736,21 @@ class Guard:
         if score >= (SPAM_THRESHOLD_NEW if new else SPAM_THRESHOLD) or mentions > MASS_MENTION_LIMIT:
             await self.delete(m)
             reason = f"mass mention ({mentions})" if mentions > MASS_MENTION_LIMIT else f"spam score {score}"
+            action_id = self.store.add_action(user.id, self.group, text, reason)
             await self.notify(ctx, m, f"{user_link(user)}, your message looked like spam and was removed.")
-            await self.log_event(ctx, f"📵 Spam message deleted ({reason}): {user_link(user)}\n<i>{html.escape(text[:200])}</i>")
-            await self.count_violation(ctx, user)
+            await self.log_event(ctx, f"📵 Spam message deleted ({reason}): {user_link(user)}\n<i>{html.escape(text[:200])}</i>",
+                                 self.learn_keyboard(action_id))
+            await self.count_violation(ctx, user, action_id)
             return
 
         for link in links:
             if is_external_invite(link, self.allowed_tme):
                 await self.delete(m)
+                action_id = self.store.add_action(user.id, self.group, text, "invite link")
                 await self.notify(ctx, m, f"{user_link(user)}, invite links to other groups/channels aren't allowed.")
-                await self.log_event(ctx, f"📢 Invite link to another group/channel deleted: {user_link(user)} → <code>{html.escape(link)}</code>")
-                await self.count_violation(ctx, user)
+                await self.log_event(ctx, f"📢 Invite link to another group/channel deleted: {user_link(user)} → <code>{html.escape(link)}</code>",
+                                     self.learn_keyboard(action_id))
+                await self.count_violation(ctx, user, action_id)
                 return
             if is_shortener(link):
                 await self.delete(m)
@@ -1433,10 +1760,29 @@ class Guard:
             reason = suspicious_domain_reason(domain_of(link), self.brand)
             if reason:
                 await self.delete(m)
+                action_id = self.store.add_action(user.id, self.group, text, f"suspicious link ({reason})")
                 await self.notify(ctx, m, f"⚠️ A suspicious link was removed ({html.escape(reason)}).")
-                await self.log_event(ctx, f"🪤 Suspicious link deleted ({html.escape(reason)}): {user_link(user)} → <code>{html.escape(link)}</code>")
-                await self.count_violation(ctx, user)
+                await self.log_event(ctx, f"🪤 Suspicious link deleted ({html.escape(reason)}): {user_link(user)} → <code>{html.escape(link)}</code>",
+                                     self.learn_keyboard(action_id))
+                await self.count_violation(ctx, user, action_id)
                 return
+
+        # Learning filter: what the rules above let through, judged by what the admins taught the bot
+        if self.cfg.get("learning_filter", True):
+            probability = self.classifier.spam_probability(text)
+            threshold = self.cfg.get("classifier_threshold") or CLASSIFIER_THRESHOLD
+            if new:
+                threshold = max(0.5, threshold - (CLASSIFIER_THRESHOLD - CLASSIFIER_THRESHOLD_NEW))
+            if probability is not None and probability >= threshold:
+                await self.delete(m)
+                action_id = self.store.add_action(user.id, self.group, text, f"learning filter {probability:.1%}")
+                await self.notify(ctx, m, f"{user_link(user)}, your message looked like spam and was removed.")
+                await self.log_event(ctx, f"🧠 Learning filter deleted a message (spam probability {probability:.1%}): "
+                                          f"{user_link(user)}\n<i>{html.escape(text[:200])}</i>",
+                                     self.learn_keyboard(action_id))
+                await self.count_violation(ctx, user, action_id)
+                return
+
         links = [l for l in links if not is_trusted_domain(domain_of(l))]  # well-known developer sites aren't scanned
 
         if links and self.vt:
@@ -1472,8 +1818,9 @@ class Guard:
         await self.log_event(ctx, f"🌊 Flooding, muted for {FLOOD_MUTE // 60} min: {user_link(user)}")
         return True
 
-    async def count_violation(self, ctx, user) -> None:
-        """A user whose messages get deleted VIOLATIONS_BEFORE_BAN times within 24 hours is banned."""
+    async def count_violation(self, ctx, user, action_id: int | None = None) -> None:
+        """A user whose messages get deleted VIOLATIONS_BEFORE_BAN times within 24 hours is banned.
+        action_id (the deletion that triggered it) adds the "not spam" / "spam" buttons to the ban log."""
         now = time.time()
         entries = self.violations[user.id]
         entries.append(now)
@@ -1482,7 +1829,8 @@ class Guard:
         if len(entries) >= VIOLATIONS_BEFORE_BAN:
             entries.clear()
             await self.ban(ctx, user.id)
-            await self.log_event(ctx, f"⛔ {VIOLATIONS_BEFORE_BAN} violations within 24 hours, banned: {user_link(user)}")
+            await self.log_event(ctx, f"⛔ {VIOLATIONS_BEFORE_BAN} violations within 24 hours, banned: {user_link(user)}",
+                                 self.learn_keyboard(action_id))
 
     async def scan_links(self, ctx, m: Message, user, links: list[str], second_pass: bool = False) -> None:
         unknown = []
@@ -1705,8 +2053,12 @@ class Guard:
             app.job_queue.run_daily(self.post_conversation_starter, time=clock(11, 0, tzinfo=local), days=(1,), data="monday")
             app.job_queue.run_daily(self.post_conversation_starter, time=clock(17, 0, tzinfo=local), days=(5,), data="friday")
         status = "on" if self.vt else "OFF (no key: files are blocked, links are not scanned)"
+        counts = self.store.sample_counts()
+        learning = (f"{'on' if self.classifier.active else 'waiting for samples'} "
+                    f"({counts['spam']} spam / {counts['ham']} normal samples)") if self.cfg.get("learning_filter", True) else "off"
         try:
-            await app.bot.send_message(self.cfg["log_channel_id"], f"⚓ {self.title} started. VirusTotal: {status}")
+            await app.bot.send_message(self.cfg["log_channel_id"],
+                                       f"⚓ {self.title} started. VirusTotal: {status}. Learning filter: {learning}")
         except TelegramError as e:
             log.warning("Could not post the startup message: %s", e)
         log.info("Guard running. Admins: %s", self.admins)
@@ -1735,7 +2087,10 @@ def main() -> None:
     app.add_handler(ChatJoinRequestHandler(guard.on_join_request))
     app.add_handler(CallbackQueryHandler(guard.on_captcha_answer, pattern=r"^cap:\d+:[0-3]$"))
     app.add_handler(CallbackQueryHandler(guard.on_dm_captcha_answer, pattern=r"^dm:\d+:[0-3]$"))
+    app.add_handler(CallbackQueryHandler(guard.on_learn_button, pattern=r"^lrn:\d+:[sh]$"))
     app.add_handler(CommandHandler("rules", guard.private_rules, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler("samples", guard.samples_command,
+                                   filters=filters.ChatType.PRIVATE | filters.ChatType.GROUPS))
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.Document.ALL, guard.private_file))
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & ~filters.Document.ALL, guard.private_help))
     app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS | filters.StatusUpdate.LEFT_CHAT_MEMBER,

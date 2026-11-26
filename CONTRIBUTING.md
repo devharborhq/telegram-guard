@@ -10,6 +10,10 @@ Thanks for helping out. Questions are welcome in the issues or in our Telegram g
   opening a pull request.
 - New spam rules should come with at least one test that matches and one normal developer
   sentence that must not match.
+- Spam samples are welcome: add new scam phrasing to `samples/spam.txt` (one message per line),
+  and normal developer messages that a filter could easily get wrong to `samples/ham.txt`. Use
+  `example.com` for links and `@example_handle` for usernames, and never paste real messages from
+  a real group.
 - Never put real tokens, chat ids, user ids or message contents from a real group in code, tests
   or issues.
 - Code, comments and log messages are in English.

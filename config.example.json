@@ -22,6 +22,8 @@
   "weekly_release_digest": true,
   "dependency_check": true,
   "conversation_starters": true,
+  "learning_filter": true,
+  "classifier_threshold": 0.95,
   "emoji_font": "",
   "digest_logo": ""
 }

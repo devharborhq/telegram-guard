@@ -31,6 +31,9 @@ so if the bot is down, requests simply wait and no files get in.
 - **New-member restriction**: no links or files during the first 24 hours.
 - **Spam text filter**: a small weighted rule set for scam texts, plus mass-mention detection.
   Repeat offenders (3 deleted messages in 24 hours) are banned.
+- **Learning spam filter**: a dependency-free Naive Bayes classifier that learns from your admins
+  (see [Teaching the bot](#teaching-the-bot)). It ships with a few dozen example messages in
+  `samples/` and catches spam the fixed rules miss, with a probability shown in the log channel.
 - **Link checks**: shortened links, invites to other groups, punycode and lookalike domains are
   removed. Other links are checked on VirusTotal, and links to domains registered in the last
   14 days (via RDAP) are removed when VirusTotal doesn't know them yet. Well-known developer sites
@@ -42,7 +45,8 @@ so if the bot is down, requests simply wait and no files get in.
 - **Admin log channel**: every action goes to a private channel, and also to a local `events.jsonl`.
 - **`/report`**: members reply to a message with `/report`; it is forwarded to the log channel.
 - **Moderator commands** (admins, as a reply): `/warn`, `/unwarn`, `/warns`, `/mute [30m|2h|1d|1w]`,
-  `/unmute`, `/ban`, `/unban [user_id]`, `/del`. Three warnings in 30 days mean a 24-hour mute.
+  `/unmute`, `/ban`, `/unban [user_id]`, `/del`, `/spam`. Three warnings in 30 days mean a 24-hour
+  mute. `/samples` (admins, in the group or in private) shows what the learning filter knows.
 - **Heartbeat**: a message in the log channel updated every 5 minutes, so an external watchdog
   (or a human) can see whether the bot is alive.
 - **Optional extras**: a weekly digest of fresh releases from popular open-source projects, a
@@ -87,11 +91,34 @@ so if the bot is down, requests simply wait and no files get in.
 | `weekly_release_digest` | no | Monday release digest (default `true`) |
 | `dependency_check` | no | Weekly OSV/PyPI check (default `true`) |
 | `conversation_starters` | no | Monday/Friday prompts (default `true`) |
+| `learning_filter` | no | Delete messages the learning filter scores as spam (default `true`); `/spam` and the log buttons keep working when it is off |
+| `classifier_threshold` | no | Spam probability at which a message is deleted, above 0.5 and at most 1.0 (default `0.95`; 0.05 lower for members in their first 24 hours) |
 | `emoji_font` | no | Path to a color emoji font for the captcha; Segoe UI Emoji, Noto Color Emoji and Apple Color Emoji are found automatically |
 | `digest_logo` | no | Path to a square image shown in the digest header |
 
 Thresholds (flood limits, raid window, spam rules, trusted domains and so on) are constants near
 the top of `guard.py`.
+
+## Teaching the bot
+
+The learning filter starts from the examples in `samples/spam.txt` and `samples/ham.txt` (loaded
+once, on the first run) and gets better as the admins correct it. It stays inactive until it has
+at least 5 samples of each kind, and it ignores messages shorter than 20 characters.
+
+- **`/spam`**: an admin replies to a spam message with `/spam`. The message is deleted, the
+  sender is banned and the text is learned as spam.
+- **Buttons in the log channel**: every log entry about a message deleted as spam (by the rules or
+  by the learning filter) and every repeat-offender ban comes with two buttons:
+  - **✅ Not spam (unban)** lifts the ban if there is one and learns the text as a normal message.
+  - **🚫 Spam (learn)** learns the text as spam (it is not shown when the bot already learned it).
+
+  Only group admins can use the buttons. The log entry is edited to show who decided, and pressing
+  the same button twice changes nothing; pressing the other one later corrects the decision.
+- **`/samples`** shows how many samples the filter has and whether it is active.
+
+Samples are stored in `guard.db` (table `sample`) next to the other bot state, so they survive
+restarts. Messages the filter deletes on its own are not learned automatically: only admin
+decisions are, which keeps a wrong guess from reinforcing itself.
 
 ## Running
 
@@ -126,7 +153,8 @@ python -m pytest -q
 ```
 
 The tests cover the pure helper functions (link extraction, durations, impersonation and spam
-detection, domain checks, file checks, config loading) and need no network or Telegram access.
+detection, domain checks, file checks, config loading) and the learning filter (tokenizer,
+classifier, sample storage), and need no network or Telegram access.
 
 ## Contributing
 
