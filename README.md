@@ -58,6 +58,10 @@ so if the bot is down, requests simply wait and no files get in.
   checks for password-protected archives and Office macros) and posted to the group if clean.
 - **Admin log channel**: every action goes to a private channel, and also to a local `events.jsonl`.
 - **`/report`**: members reply to a message with `/report`; it is forwarded to the log channel.
+- **`/param`** (optional, for drone and autopilot groups): `/param FS_THR_ENABLE` explains an ArduPilot
+  parameter with its values, range and docs link. `/param plane ARSPD_USE` picks the vehicle,
+  `/param BATT_FS*` lists by prefix and `/param low battery` searches by words. The data is ArduPilot's
+  own parameter list, cached for a week in `data_dir/ardupilot/`.
 - **Moderator commands** (admins, as a reply): `/warn`, `/unwarn`, `/warns`, `/mute [30m|2h|1d|1w]`,
   `/unmute`, `/ban`, `/unban [user_id]`, `/del`, `/spam`. Three warnings in 30 days mean a 24-hour
   mute. `/samples` (admins, in the group or in private) shows what the learning filter knows.
@@ -107,6 +111,7 @@ so if the bot is down, requests simply wait and no files get in.
 | `dependency_check` | no | Weekly OSV/PyPI check (default `true`) |
 | `conversation_starters` | no | Monday/Friday prompts (default `true`) |
 | `learning_filter` | no | Delete messages the learning filter scores as spam (default `true`); `/spam` and the log buttons keep working when it is off |
+| `ardupilot_params` | no | `true` turns on the `/param` ArduPilot parameter lookup (default `false`) |
 | `classifier_threshold` | no | Spam probability at which a message is deleted, above 0.5 and at most 1.0 (default `0.95`; 0.05 lower for members in their first 24 hours) |
 | `dry_run` | no | `true` to only report what the bot would do, without deleting, banning, muting or declining anything (default `false`); see [Try it safely first](#try-it-safely-first) |
 | `data_dir` | no | Folder for `guard.db`, `events.jsonl`, `heartbeat.json` and the logs (default: next to `guard.py`; a relative path is relative to `guard.py`). The `GUARD_DATA_DIR` environment variable takes precedence; the Docker image sets it to `/app/data` |

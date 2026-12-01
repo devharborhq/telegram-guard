@@ -21,7 +21,7 @@ RUN useradd --system --uid 10001 --home-dir /app --shell /usr/sbin/nologin guard
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install -r requirements.txt
-COPY guard.py release_digest.py ./
+COPY guard.py release_digest.py ardupilot_params.py ./
 # Seed examples for the learning filter (only read on the first run, when guard.db has no samples)
 COPY samples/ samples/
 RUN mkdir -p /app/data && chown guard:guard /app/data

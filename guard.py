@@ -25,6 +25,7 @@ What it does:
     Latin with lookalike Cyrillic/Greek letters; trusted ("approved") members skip the
     false-positive-prone text checks.
   - Dry-run mode ("dry_run": true): the bot only reports what it would have done.
+  - Optional /param command: ArduPilot parameter lookup for drone and autopilot groups.
   - Every action is written to a private admin log channel.
 
 Run:     python guard.py
@@ -56,6 +57,8 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import httpx
+
+import ardupilot_params
 from telegram import (
     ChatMember,
     ChatPermissions,
@@ -249,6 +252,8 @@ def load_config(path: Path = CONFIG_PATH) -> dict:
         "emoji_font": _opt_str(data, "emoji_font"),
         "digest_logo": _opt_str(data, "digest_logo"),
         "learning_filter": bool(data.get("learning_filter", True)),
+        # /param: ArduPilot parameter lookup for drone/autopilot communities
+        "ardupilot_params": bool(data.get("ardupilot_params", False)),
         "classifier_threshold": threshold,
         # Report what would have happened instead of deleting, banning, muting or declining anything
         "dry_run": bool(data.get("dry_run", False)),
@@ -1236,6 +1241,8 @@ class Guard:
         self.dm_scanning: set[int] = set()      # members whose private file is being scanned
         self.domain_ages: dict[str, int | None] = {}
         self.last_report: dict[int, float] = {}
+        self.last_param: dict[int, float] = {}
+        self.params = ardupilot_params.ParamStore(DATA_DIR / "ardupilot") if cfg.get("ardupilot_params") else None
         self.newcomers: list = []
         self.welcome_job = None
         self.violations: dict[int, deque[float]] = defaultdict(deque)
@@ -1963,6 +1970,26 @@ class Guard:
             log.warning("Could not mute %s: %s", user_id, e)
 
     # -- member reports: /report as a reply to the offending message --
+    # -- /param: ArduPilot parameter lookup (group and private chat) --
+    PARAM_COOLDOWN = 5  # seconds between two lookups by the same person
+
+    async def param_command(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+        m = update.effective_message
+        chat = update.effective_chat
+        if not m or not chat or not m.from_user or not self.params:
+            return
+        if chat.type != "private" and chat.id != self.group:
+            return
+        now = time.time()
+        if now - self.last_param.get(m.from_user.id, 0) < self.PARAM_COOLDOWN:
+            return
+        self.last_param[m.from_user.id] = now
+        text = await self.params.answer(list(ctx.args or []))
+        try:
+            await m.reply_text(text[:4096], parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+        except TelegramError as e:
+            log.warning("/param reply failed: %s", e)
+
     async def report(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         m = update.effective_message
         if not m or not update.effective_chat or update.effective_chat.id != self.group or not m.from_user:
@@ -2617,6 +2644,9 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(guard.on_dm_captcha_answer, pattern=r"^dm:\d+:[0-3]$"))
     app.add_handler(CallbackQueryHandler(guard.on_learn_button, pattern=r"^lrn:\d+:[sh]$"))
     app.add_handler(CommandHandler("rules", guard.private_rules, filters=filters.ChatType.PRIVATE))
+    if cfg.get("ardupilot_params"):
+        app.add_handler(CommandHandler("param", guard.param_command,
+                                       filters=filters.ChatType.PRIVATE | filters.ChatType.GROUPS))
     app.add_handler(CommandHandler("samples", guard.samples_command,
                                    filters=filters.ChatType.PRIVATE | filters.ChatType.GROUPS))
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.Document.ALL, guard.private_file))

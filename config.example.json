@@ -23,6 +23,7 @@
   "dependency_check": true,
   "conversation_starters": true,
   "learning_filter": true,
+  "ardupilot_params": false,
   "classifier_threshold": 0.95,
 
   "dry_run": false,
