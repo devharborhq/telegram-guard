@@ -1562,7 +1562,7 @@ class Guard:
     def _dm_captcha_text(self, name: str, attempt: int) -> str:
         if attempt > 1:
             return "🙂 Not quite, here's a new one. Tap the button with the <b>same picture</b> 👇"
-        return (f"⚓ Hi {html.escape(name)}! One quick step to join <b>{html.escape(self.name)}</b>:\n"
+        return (f"🧪 Hi {html.escape(name)}! One quick step to join <b>{html.escape(self.name)}</b>:\n"
                 f"👉 Tap the button with the <b>same picture</b> as the image 👇")
 
     def _group_link(self) -> str:
@@ -1732,7 +1732,7 @@ class Guard:
         if correct:
             await self.unrestrict(ctx, user_id)
             self.store.mark_joined(user_id)
-            await q.answer("Welcome aboard! ⚓ Please read the pinned rules.")
+            await q.answer("Welcome aboard! 🧪 Please read the pinned rules.")
             await self.log_event(ctx, f"✅ Passed the join check: {pending['name']}")
         else:
             await q.answer("Wrong answer.", show_alert=True)
@@ -2455,7 +2455,7 @@ class Guard:
 
     # -- private file submission --
     def help_text(self) -> str:
-        return (f"⚓ <b>{html.escape(self.title)}</b>\n\n"
+        return (f"🧪 <b>{html.escape(self.title)}</b>\n\n"
                 "Members can't post files in the group directly. Send the file to me here: "
                 "I'll scan it with VirusTotal and, if it's clean, post it to the group for you.\n\n"
                 "Executables (.exe, .apk, .msi, ...) aren't allowed. Max size: 20 MB.")
@@ -2606,7 +2606,7 @@ class Guard:
             log.warning("DRY RUN: no destructive actions will be taken, only logged")
         try:
             await app.bot.send_message(self.cfg["log_channel_id"],
-                                       f"⚓ {html.escape(self.title)} started. VirusTotal: {status}. "
+                                       f"🧪 {html.escape(self.title)} started. VirusTotal: {status}. "
                                        f"Learning filter: {learning}{dry}",
                                        parse_mode=ParseMode.HTML)
         except TelegramError as e:

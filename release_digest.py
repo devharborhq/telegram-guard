@@ -182,7 +182,7 @@ def caption(items: list[dict], group_username: str | None = None) -> str:
                      f" · ★ {p['stars']:,} · {html.escape(p['language'])}")
     lines += ["", "Already upgraded? Share what broke (or didn't)."]
     if group_username:
-        lines.append(f"⚓ t.me/{html.escape(group_username)}")
+        lines.append(f"🧪 t.me/{html.escape(group_username)}")
     return "\n".join(lines)
 
 
